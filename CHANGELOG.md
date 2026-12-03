@@ -2,6 +2,13 @@
 
 <!--- next entry here -->
 
+## 0.57.0
+2026-12-03
+
+### Features
+
+- Group renovate MRs and run on a weekly schedule (4cf0a26642f7062f0d2ecf2f74d8870f5c6f8fa7)
+
 ## 0.56.0
 2026-11-27
 
