@@ -2,6 +2,13 @@
 
 <!--- next entry here -->
 
+## 0.57.1
+2026-12-07
+
+### Fixes
+
+- Remove "schedule" from renovate config (57f3f0273d4d544352032150eedda1c133c606fa)
+
 ## 0.57.0
 2026-12-03
 
