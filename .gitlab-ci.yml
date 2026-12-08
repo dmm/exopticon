@@ -1,4 +1,4 @@
-image: rust:1.47.0-buster@sha256:48f4b36c3f3492b82a5e14b2fc991d3163c1d2ce18ac1f0561e9657103192713
+image: rust:1.79.0-buster@sha256:3ccb54f58e7853d290648010f0b6cc3432590d304f419485ce022e2b18cd1b46
 
 # Set any required environment variables here
 variables:
@@ -20,7 +20,7 @@ stages:
 
 version:
   stage: version
-  image: registry.gitlab.com/juhani/go-semrel-gitlab:v0.19.0@sha256:37d80d80bf4c2c6b7111092902d90be796e617fed5438eaddfac4a1f89c26685
+  image: registry.gitlab.com/juhani/go-semrel-gitlab:v0.21.1@sha256:9bde0390b066498c3fe3065971651e4e7a3f34c3dbabc0ac7f85b33d9a693fdb
   script:
     - release next-version --bump-patch > .next-version
   artifacts:
@@ -31,7 +31,7 @@ version:
 
 pre-release:
   stage: build
-  image: docker:29-cli@sha256:5a7af0dcb0e46c803efe9b45371dd21cb500e5b4453250394ac6f06d49b6e6f1
+  image: docker:29-cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c
   before_script:
     - mkdir -p ~/.docker
     - printf '%s' "$DOCKER_AUTH_CONFIG" > ~/.docker/config.json
@@ -44,7 +44,7 @@ pre-release:
 
 build-image:
   stage: image
-  image: docker:29-cli@sha256:5a7af0dcb0e46c803efe9b45371dd21cb500e5b4453250394ac6f06d49b6e6f1
+  image: docker:29-cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c
   before_script:
     - mkdir -p ~/.docker
     - printf '%s' "$DOCKER_AUTH_CONFIG" > ~/.docker/config.json
