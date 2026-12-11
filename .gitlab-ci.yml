@@ -31,7 +31,7 @@ version:
 
 pre-release:
   stage: build
-  image: docker:29-cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c
+  image: docker:29-cli@sha256:eade43d42d61395f3378ab33afb671f8f31cdc1429a525341911346348173c35
   before_script:
     - mkdir -p ~/.docker
     - printf '%s' "$DOCKER_AUTH_CONFIG" > ~/.docker/config.json
@@ -44,7 +44,7 @@ pre-release:
 
 build-image:
   stage: image
-  image: docker:29-cli@sha256:f65e9c50deb9606383e317aabf6ea5336a5e81721ff038de7ec988b998a6336c
+  image: docker:29-cli@sha256:eade43d42d61395f3378ab33afb671f8f31cdc1429a525341911346348173c35
   before_script:
     - mkdir -p ~/.docker
     - printf '%s' "$DOCKER_AUTH_CONFIG" > ~/.docker/config.json
