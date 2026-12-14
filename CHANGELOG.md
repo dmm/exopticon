@@ -2,6 +2,13 @@
 
 <!--- next entry here -->
 
+## 0.57.3
+2026-12-14
+
+### Fixes
+
+- chore(deps): update docker images and digests (f4a104b3ef8411760dda6dbd924a17dcd9978394)
+
 ## 0.57.2
 2026-12-08
 
