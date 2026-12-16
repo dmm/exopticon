@@ -2,6 +2,13 @@
 
 <!--- next entry here -->
 
+## 0.57.4
+2026-12-16
+
+### Fixes
+
+- **deps:** update web non-major dependencies (94ddc248e0e366516e43f19a971f110ad384d524)
+
 ## 0.57.3
 2026-12-14
 
