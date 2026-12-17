@@ -2,6 +2,13 @@
 
 <!--- next entry here -->
 
+## 0.57.6
+2026-12-17
+
+### Fixes
+
+- chore(deps): update docker:29-cli docker digest to cc8dfc3 (df83985679b65aee3da5c2a1a7521dcb3c4fdab7)
+
 ## 0.57.5
 2026-12-17
 
