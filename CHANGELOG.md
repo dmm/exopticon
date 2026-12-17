@@ -2,6 +2,13 @@
 
 <!--- next entry here -->
 
+## 0.57.5
+2026-12-17
+
+### Fixes
+
+- **deps:** update rust non-major dependencies (e2447ecb7051d25ae0d23844f0ee8a99f260c403)
+
 ## 0.57.4
 2026-12-16
 
