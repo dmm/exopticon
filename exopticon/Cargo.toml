@@ -37,13 +37,13 @@ futures-util = "0.3.31"
 libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 log = "0.4"
 metrics = "0.25"
-mimalloc = { version = "0.1", default-features = false }
 mime_guess = "2"
 rand = "0.10"
 futures = "0.3"
 r2d2 = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rust-embed = { version = "8.5", features = ["interpolate-folder-path"] }
+rustfs-mimalloc = "0.8.0"
 tempfile = "3"
 time = { version = "0.3", default-features = false, features = ["std"] }
 tokio = { version = "^1.40.0", features = ["full", "tracing"] }

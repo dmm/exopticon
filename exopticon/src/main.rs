@@ -102,7 +102,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: rustfs_mimalloc::MiMalloc = rustfs_mimalloc::MiMalloc;
 
 /// size of webrtc udp send/recv buffers if not set with env variable
 static DEFAULT_BUFFER_SIZE: usize = 2_097_152;
