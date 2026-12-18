@@ -29,9 +29,8 @@ bytes = "^1.7"
 console-subscriber = { version = "0.5", optional = true }
 conv = "0.3.3"
 chrono = { version = "0.4", features = ["serde"] }
-chrono-tz = "0.10"
-diesel = { version = "2.3", features = ["sqlite", "r2d2", "chrono", "returning_clauses_for_sqlite_3_35"] }
-diesel_migrations = { version = "2.3", features = ["sqlite"] }
+diesel = { version = "^2.4.1", features = ["sqlite", "r2d2", "chrono", "returning_clauses_for_sqlite_3_35"] }
+diesel_migrations = { version = "^2.4", features = ["sqlite"] }
 diqwest = "3.2"
 dotenv = "0.15"
 futures-util = "0.3.31"
