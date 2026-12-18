@@ -2,6 +2,15 @@
 
 <!--- next entry here -->
 
+## 0.57.8
+2026-12-18
+
+### Fixes
+
+- Update diesel to 2.4.1 (51155d4fc6171eb5b58cc85c2f5525e3042629ac)
+- remove unused deps (5dfc5904c6005ec2c0304a579b45129526107295)
+- Switch to rustfs_mimalloc (1f94a272b135a547e744086ae10b8563f0587318)
+
 ## 0.57.7
 2026-12-18
 
