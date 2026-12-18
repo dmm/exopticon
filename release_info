@@ -1,4 +1,4 @@
-RELEASE_URL=https://gitlab.com/api/v4/projects/6717057/jobs/19098979738/artifacts/release
+RELEASE_URL=https://gitlab.com/api/v4/projects/6717057/jobs/19122492652/artifacts/release
 RELEASE_DESC="x86_64 Linux binary"
-RELEASE_SHA=df83985679b65aee3da5c2a1a7521dcb3c4fdab7
-RELEASE_VERSION=0.57.6
+RELEASE_SHA=fc96f1f1c637f4607ffcddb1292fe05d51631b51
+RELEASE_VERSION=0.57.7
