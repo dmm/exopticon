@@ -1,9 +1,6 @@
 FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS node
 
-FROM quay.io/almalinuxorg/almalinux:10@sha256:498b0b31dab82c3be22ac50efb8bf865adce85576495da20de8cedc48b29eec6 AS base
-
-# Install EPEL
-RUN  dnf install -y https://dl.fedoraproject.org/pub/epel/epel-release-latest-10.noarch.rpm
+FROM quay.io/almalinuxorg/10-minimal:10@sha256:37494fde965664316a6ce8579baec3bd9830ce150278ac1d39a94a06fbd35243 AS base
 
 ENV CUDA_VERSION=13.0.1
 ENV CUDA_MAJOR=13
@@ -23,9 +20,9 @@ RUN NVIDIA_GPGKEY_SUM=afbea87d3b979b3788ef34223aeeb323ade481128e2c133723ae99b8a5
     curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/rhel10/x86_64/CDF6BA43.pub | sed '/^Version/d' > /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA && \
     echo "$NVIDIA_GPGKEY_SUM  /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA" | sha256sum -c --strict -
 
-RUN dnf upgrade -y \
-    && dnf install -y cuda-cudart-13-0 cuda-compat-13-0 \
-    && dnf clean all \
+RUN microdnf upgrade -y \
+    && microdnf install -y cuda-cudart-13-0 cuda-compat-13-0 shadow-utils \
+    && microdnf clean all \
     && rm -rf /var/cache/yum/*
 # For libraries in the cuda-compat-* package: https://docs.nvidia.com/cuda/eula/index.html#attachment-a
 # RUN yum upgrade -y && yum install -y \
@@ -50,20 +47,20 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 FROM base AS cuda-runtime
 
-RUN dnf install -y \
+RUN microdnf install -y \
     cuda-libraries-13-0 \
     cuda-nvtx-13-0 \
     libnpp-13-0 \
     libcublas-13-0 \
     libnccl \
     cudnn \
-    && dnf clean all \
+    && microdnf clean all \
     && rm -rf /var/cache/yum/*
 
 
 FROM cuda-runtime AS cuda-devel
 
-RUN dnf install -y \
+RUN microdnf install -y \
     cuda-command-line-tools-13-0 \
     cuda-libraries-devel-13-0 \
     cuda-minimal-build-13-0 \
@@ -74,18 +71,21 @@ RUN dnf install -y \
     libnccl-devel \
     libcudnn9-devel-cuda-13 \
     libcudnn9-headers-cuda-13 \
-    && dnf clean all \
+    && microdnf clean all \
     && rm -rf /var/cache/yum/*
 
 FROM cuda-devel AS exopticon-build
 
 WORKDIR /exopticon
 
-RUN dnf install -y \
+RUN microdnf install -y epel-release \
+    && microdnf install -y \
     make \
     mold \
     clang \
     git \
+    tar \
+    gzip \
     gstreamer1 \
     gstreamer1-devel \
     gstreamer1-plugins-bad-free-devel \
@@ -101,7 +101,7 @@ RUN dnf install -y \
     perl-File-Compare \
     perl-File-Copy \
     perl-Time-Piece \
-    && dnf clean all \
+    && microdnf clean all \
     && rm -rf /var/cache/yum/*
 
 # Match the Node.js version used to build and test the Angular app locally.
@@ -154,7 +154,7 @@ WORKDIR /exopticon
 
 USER root
 
-RUN dnf install -y \
+RUN microdnf install -y \
     gstreamer1 \
     gstreamer1-plugins-bad-free \
     gstreamer1-plugins-base \
@@ -163,7 +163,7 @@ RUN dnf install -y \
     sqlite-libs \
     # for Rust openssl crate:
     openssl \
-    && dnf clean all \
+    && microdnf clean all \
     && rm -rf /var/cache/yum/*
 
 FROM exopticon-prod AS exopticon-cuda
