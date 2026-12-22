@@ -2,6 +2,13 @@
 
 <!--- next entry here -->
 
+## 0.57.9
+2026-12-22
+
+### Fixes
+
+- Switch to alma-minimal base image (af17ddf2772849897bdf4a611ca25b7c3580dff6)
+
 ## 0.57.8
 2026-12-18
 
