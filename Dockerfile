@@ -1,4 +1,4 @@
-FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS node
+FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS node
 
 FROM quay.io/almalinuxorg/10-minimal:10@sha256:37494fde965664316a6ce8579baec3bd9830ce150278ac1d39a94a06fbd35243 AS base
 

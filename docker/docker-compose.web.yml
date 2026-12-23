@@ -2,7 +2,7 @@ version: '2.4'
 
 services:
   caddy:
-    image: quay.io/fariszr/caddy-dns:desec@sha256:4da0b759fe50ff9cd72d1a383c020bc6ddf0e6e7efc95aab8163ce57d15d24d1
+    image: quay.io/fariszr/caddy-dns:desec@sha256:19e5528d6a8f1fb2cbabb1856c6bbcaa9ec49578d4e8cac2b0a040b4f6d3fcd3
     restart: always
     ports:
       - 80:80  # Needed for the ACME HTTP-01 challenge.
