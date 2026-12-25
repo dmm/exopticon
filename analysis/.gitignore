@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+outputs/
+*.pt
+*.onnx
+*.engine
+*.engine.json

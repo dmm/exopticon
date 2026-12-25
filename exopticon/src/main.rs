@@ -67,6 +67,8 @@ mod schema;
 /// Utility functions
 mod utils;
 
+#[allow(dead_code)] // Wired by analysis_actor and analysis_supervisor in subsequent steps.
+mod analysis_protocol;
 mod capture_actor;
 mod capture_supervisor;
 mod file_deletion_actor;

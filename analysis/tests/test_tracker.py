@@ -1,0 +1,89 @@
+"""Unit tests for object tracking and tentative-to-confirmed track promotion."""
+
+from __future__ import annotations
+
+from exopticon_analysis.models import BBox, Detection
+from exopticon_analysis.tracker import ObjectTracker, TrackerConfig
+
+
+def _person(x1: float, y1: float, x2: float, y2: float, conf: float = 0.8) -> Detection:
+    return Detection(label="person", confidence=conf, bbox=BBox(x1, y1, x2, y2))
+
+
+def test_single_frame_false_positive_is_discarded_without_confirmation() -> None:
+    tracker = ObjectTracker(
+        1920,
+        1080,
+        TrackerConfig(confirm_min_hits=3, tentative_max_age_sec=1.5),
+    )
+
+    tracker.update(1.0, 15, [_person(100, 100, 200, 300, conf=0.75)])
+    tracker.step_no_motion(3.0)
+    tracks, discarded = tracker.finalize()
+
+    assert tracks == []
+    assert discarded == 1
+
+
+def test_consistent_detections_promote_track_and_record_best_frame() -> None:
+    tracker = ObjectTracker(
+        1920,
+        1080,
+        TrackerConfig(
+            confirm_min_hits=3,
+            confirm_min_peak_confidence=0.6,
+            confirmed_max_age_sec=3.0,
+        ),
+    )
+
+    tracker.update(10.0, 150, [_person(100, 100, 200, 300, conf=0.55)])
+    tracker.update(10.2, 153, [_person(105, 100, 205, 300, conf=0.88)])
+    tracker.update(10.4, 156, [_person(110, 100, 210, 300, conf=0.72)])
+    tracks, discarded = tracker.finalize()
+
+    assert discarded == 0
+    assert len(tracks) == 1
+    track = tracks[0]
+    assert track.confirmed is True
+    assert track.start_sec == 10.0
+    assert track.confirmed_sec == 10.4
+    assert track.end_sec == 10.4
+    assert track.detection_count == 3
+    assert track.best_frame.frame_index == 153
+    assert track.best_frame.confidence == 0.88
+
+
+def test_low_confidence_track_never_confirms_even_with_many_hits() -> None:
+    tracker = ObjectTracker(
+        1920,
+        1080,
+        TrackerConfig(confirm_min_hits=2, confirm_min_peak_confidence=0.6),
+    )
+
+    tracker.update(1.0, 1, [_person(10, 10, 80, 180, conf=0.40)])
+    tracker.update(1.2, 2, [_person(12, 10, 82, 180, conf=0.45)])
+    tracker.update(1.4, 3, [_person(14, 10, 84, 180, conf=0.48)])
+    tracks, discarded = tracker.finalize()
+
+    assert tracks == []
+    assert discarded == 1
+
+
+def test_gap_exceeding_confirmed_max_age_splits_lingering_person_cleanly() -> None:
+    tracker = ObjectTracker(
+        1920,
+        1080,
+        TrackerConfig(confirm_min_hits=2, confirmed_max_age_sec=3.0),
+    )
+
+    tracker.update(1.0, 1, [_person(100, 100, 200, 300, conf=0.8)])
+    tracker.update(1.2, 2, [_person(102, 100, 202, 300, conf=0.85)])
+    tracker.step_no_motion(5.0)
+    tracker.update(6.0, 90, [_person(100, 100, 200, 300, conf=0.82)])
+    tracker.update(6.2, 93, [_person(102, 100, 202, 300, conf=0.84)])
+    tracks, discarded = tracker.finalize()
+
+    assert discarded == 0
+    assert len(tracks) == 2
+    assert (tracks[0].start_sec, tracks[0].end_sec) == (1.0, 1.2)
+    assert (tracks[1].start_sec, tracks[1].end_sec) == (6.0, 6.2)
