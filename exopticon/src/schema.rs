@@ -37,6 +37,25 @@ diesel::table! {
 }
 
 diesel::table! {
+    object_tracks (id) {
+        id -> BigInt,
+        camera_name -> Text,
+        worker_track_id -> BigInt,
+        label -> Text,
+        state -> Text,
+        start_time_us -> BigInt,
+        confirmed_time_us -> BigInt,
+        end_time_us -> BigInt,
+        detection_count -> Integer,
+        max_confidence -> Double,
+        mean_confidence -> Double,
+        best_frame_time_us -> BigInt,
+        best_bbox_json -> Text,
+        observations_json -> Text,
+    }
+}
+
+diesel::table! {
     storage_groups (name) {
         name -> Text,
         display_name -> Text,
@@ -86,6 +105,7 @@ diesel::table! {
 diesel::joinable!(camera_group_memberships -> camera_groups (camera_group_name));
 diesel::joinable!(camera_group_memberships -> cameras (camera_name));
 diesel::joinable!(cameras -> storage_groups (storage_group_name));
+diesel::joinable!(object_tracks -> cameras (camera_name));
 diesel::joinable!(user_sessions -> users (user_name));
 diesel::joinable!(video_files -> video_units (video_unit_id));
 diesel::joinable!(video_units -> cameras (camera_name));
@@ -94,6 +114,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     camera_group_memberships,
     camera_groups,
     cameras,
+    object_tracks,
     storage_groups,
     user_sessions,
     users,

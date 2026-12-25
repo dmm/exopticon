@@ -51,6 +51,8 @@ pub mod auth;
 pub mod camera_groups;
 pub mod cameras;
 pub mod configuration;
+#[allow(dead_code)] // Wired by analysis_actor in the next integration step.
+pub mod object_tracks;
 pub mod storage_groups;
 pub mod video_units;
 
@@ -139,6 +141,8 @@ pub enum OtherError {
     PasswordHash(bcrypt::BcryptError),
     #[error("invalid timestamp stored in database: {field}={value}")]
     InvalidTimestamp { field: &'static str, value: i64 },
+    #[error("json serialization error: {0}")]
+    Json(serde_json::Error),
 }
 
 const fn datetime_to_micros(timestamp: DateTime<Utc>) -> i64 {
@@ -727,7 +731,8 @@ pub mod tests {
 
         let (_dir, service) = migrated_service();
         let mut conn = service.pool.get().unwrap();
-        conn.revert_last_migration(crate::MIGRATIONS).unwrap();
+        let camera_fields_migration = diesel::migration::MigrationVersion::from("20261120000001");
+        while conn.revert_last_migration(crate::MIGRATIONS).unwrap() != camera_fields_migration {}
         conn.batch_execute(
             "
             INSERT INTO storage_groups VALUES ('primary', 'Primary', '/video', 1024);
@@ -1582,5 +1587,258 @@ pub mod tests {
             assert_eq!(file.video_unit_id, unit.id);
             assert_eq!(file.size, 1);
         }
+    }
+
+    fn track_payload(
+        camera_name: &str,
+        worker_track_id: u64,
+        label: &str,
+        start: DateTime<Utc>,
+        confirmed: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> crate::analysis_protocol::TrackPayload {
+        use crate::analysis_protocol::{BoundingBox, TrackObservation, TrackPayload};
+
+        TrackPayload {
+            camera_name: camera_name.to_string(),
+            worker_track_id,
+            label: label.to_string(),
+            start_time_us: start.timestamp_micros(),
+            confirmed_time_us: confirmed.timestamp_micros(),
+            end_time_us: end.timestamp_micros(),
+            detection_count: 3,
+            max_confidence: 0.88,
+            mean_confidence: 0.81,
+            best_frame_time_us: confirmed.timestamp_micros(),
+            best_bbox: BoundingBox {
+                x1: 100.0,
+                y1: 200.0,
+                x2: 260.0,
+                y2: 520.0,
+            },
+            observations: vec![TrackObservation {
+                time_us: start.timestamp_micros(),
+                confidence: 0.78,
+                bbox: BoundingBox {
+                    x1: 95.0,
+                    y1: 195.0,
+                    x2: 255.0,
+                    y2: 515.0,
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn confirmed_track_lifecycle_persists_updates_and_closes() {
+        use super::object_tracks::ObjectTrackState;
+        use crate::analysis_protocol::{BoundingBox, TrackObservation};
+
+        let (_dir, service) = configured_service();
+        let initial = track_payload("front", 7, "person", at(10), at(11), at(11));
+
+        let track_id = service
+            .insert_confirmed_track(&initial)
+            .expect("confirmed track inserted");
+        let inserted = service
+            .fetch_object_track(track_id)
+            .expect("inserted track loaded");
+        assert_eq!(inserted.state, ObjectTrackState::Confirmed);
+        assert_eq!(inserted.camera_name, "front");
+        assert_eq!(inserted.worker_track_id, 7);
+        assert_eq!(inserted.start_time, at(10));
+        assert_eq!(inserted.end_time, at(11));
+
+        let mut updated_payload = track_payload("front", 7, "person", at(10), at(11), at(18));
+        updated_payload.detection_count = 20;
+        updated_payload.max_confidence = 0.94;
+        updated_payload.mean_confidence = 0.87;
+        updated_payload.best_frame_time_us = at(15).timestamp_micros();
+        updated_payload.best_bbox = BoundingBox {
+            x1: 140.0,
+            y1: 210.0,
+            x2: 320.0,
+            y2: 560.0,
+        };
+        updated_payload.observations.push(TrackObservation {
+            time_us: at(15).timestamp_micros(),
+            confidence: 0.94,
+            bbox: updated_payload.best_bbox.clone(),
+        });
+
+        service
+            .update_object_track(track_id, &updated_payload)
+            .expect("track updated");
+        let after_update = service
+            .fetch_object_track(track_id)
+            .expect("updated track loaded");
+        assert_eq!(after_update.state, ObjectTrackState::Confirmed);
+        assert_eq!(after_update.end_time, at(18));
+        assert_eq!(after_update.detection_count, 20);
+        assert_eq!(after_update.best_frame_time, at(15));
+        assert_eq!(after_update.observations.len(), 2);
+
+        let mut closing = updated_payload;
+        closing.end_time_us = at(22).timestamp_micros();
+        closing.detection_count = 28;
+        service
+            .close_object_track(track_id, &closing)
+            .expect("track closed");
+
+        let closed = service
+            .fetch_object_track(track_id)
+            .expect("closed track loaded");
+        assert_eq!(closed.state, ObjectTrackState::Closed);
+        assert_eq!(closed.end_time, at(22));
+        assert_eq!(closed.detection_count, 28);
+
+        // Closed tracks reject subsequent in-progress updates.
+        let err = service
+            .update_object_track(track_id, &closing)
+            .expect_err("closed track should reject update");
+        assert!(matches!(err, super::Error::NotFound));
+    }
+
+    #[test]
+    fn insert_confirmed_track_rejects_unknown_camera() {
+        let (_dir, service) = configured_service();
+        let payload = track_payload("missing-camera", 1, "person", at(0), at(1), at(2));
+
+        let err = service
+            .insert_confirmed_track(&payload)
+            .expect_err("unknown camera rejected");
+        assert!(matches!(err, super::Error::NotFound));
+    }
+
+    #[test]
+    fn close_all_confirmed_tracks_recovers_orphaned_tracks_without_touching_closed_rows() {
+        use super::object_tracks::ObjectTrackState;
+
+        let (_dir, service) = configured_service();
+        let open_id = service
+            .insert_confirmed_track(&track_payload("front", 1, "person", at(0), at(1), at(5)))
+            .expect("open track inserted");
+        let closed_payload = track_payload("back", 2, "person", at(10), at(11), at(15));
+        let closed_id = service
+            .insert_confirmed_track(&closed_payload)
+            .expect("second track inserted");
+        service
+            .close_object_track(closed_id, &closed_payload)
+            .expect("second track closed");
+
+        let recovered = service
+            .close_all_confirmed_tracks()
+            .expect("orphaned tracks closed");
+
+        assert_eq!(recovered, 1);
+        assert_eq!(
+            service
+                .fetch_object_track(open_id)
+                .expect("open track loaded")
+                .state,
+            ObjectTrackState::Closed
+        );
+        assert_eq!(
+            service
+                .fetch_object_track(closed_id)
+                .expect("closed track loaded")
+                .state,
+            ObjectTrackState::Closed
+        );
+    }
+
+    #[test]
+    fn object_tracks_range_query_filters_by_camera_and_label() {
+        let (_dir, service) = configured_service();
+        let front_person = service
+            .insert_confirmed_track(&track_payload("front", 1, "person", at(10), at(11), at(20)))
+            .expect("front person inserted");
+        let front_car = service
+            .insert_confirmed_track(&track_payload("front", 2, "car", at(12), at(13), at(18)))
+            .expect("front car inserted");
+        let back_person = service
+            .insert_confirmed_track(&track_payload("back", 3, "person", at(15), at(16), at(25)))
+            .expect("back person inserted");
+
+        let all_in_window: Vec<i64> = service
+            .fetch_object_tracks_in_range(None, None, at(0), at(30))
+            .expect("all tracks fetched")
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(all_in_window, vec![front_person, front_car, back_person]);
+
+        let front_only: Vec<i64> = service
+            .fetch_object_tracks_in_range(Some("front"), None, at(0), at(30))
+            .expect("front tracks fetched")
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(front_only, vec![front_person, front_car]);
+
+        let people_only: Vec<i64> = service
+            .fetch_object_tracks_in_range(None, Some("person"), at(0), at(30))
+            .expect("person tracks fetched")
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(people_only, vec![front_person, back_person]);
+
+        let front_people: Vec<i64> = service
+            .fetch_object_tracks_in_range(Some("front"), Some("person"), at(0), at(30))
+            .expect("front person tracks fetched")
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(front_people, vec![front_person]);
+    }
+
+    #[test]
+    fn object_tracks_range_query_excludes_touching_boundaries() {
+        let (_dir, service) = configured_service();
+        // Ends exactly at window begin (10s): must be excluded.
+        service
+            .insert_confirmed_track(&track_payload("front", 1, "person", at(0), at(1), at(10)))
+            .expect("left boundary track inserted");
+        // Starts exactly at window end (20s): must be excluded.
+        service
+            .insert_confirmed_track(&track_payload("front", 2, "person", at(20), at(21), at(30)))
+            .expect("right boundary track inserted");
+
+        let tracks = service
+            .fetch_object_tracks_in_range(Some("front"), None, at(10), at(20))
+            .expect("boundary window queried");
+        assert_eq!(tracks, Vec::new());
+
+        // Track overlapping the window by 1s is included.
+        let overlapping_id = service
+            .insert_confirmed_track(&track_payload("front", 3, "person", at(19), at(20), at(25)))
+            .expect("overlapping track inserted");
+        let tracks = service
+            .fetch_object_tracks_in_range(Some("front"), None, at(10), at(20))
+            .expect("overlapping window queried");
+        assert_eq!(
+            tracks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![overlapping_id]
+        );
+    }
+
+    #[test]
+    fn deleting_camera_cascades_to_object_tracks() {
+        use crate::schema::cameras;
+
+        let (_dir, service) = configured_service();
+        let track_id = service
+            .insert_confirmed_track(&track_payload("front", 1, "person", at(10), at(11), at(20)))
+            .expect("track inserted");
+
+        diesel::delete(cameras::table.find("front"))
+            .execute(&mut service.pool.get().expect("delete connection"))
+            .expect("camera deleted");
+
+        let err = service
+            .fetch_object_track(track_id)
+            .expect_err("cascaded track should be removed");
+        assert!(matches!(err, super::Error::NotFound));
     }
 }
