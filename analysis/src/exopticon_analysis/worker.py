@@ -1,16 +1,27 @@
-"""Analysis worker process communicating with EXOPTICON over stdin/stdout.
+"""Live GPU analysis worker (NVDEC decode -> GPU letterbox -> batched YOLO -> tracker).
 
-This module intentionally uses only the Python standard library so `--skeleton`
-mode starts quickly and runs without GPU or PyTorch dependencies (including in
-CI integration tests).
+Runs a 2-thread architecture over EXOPTICON's stdin/stdout wire protocol:
+  - Thread A (Reader/Decoder): reads length-delimited H.264/H.265 packets from
+    stdin, feeds per-camera NVDEC decoders, subsamples by UTC timestamp to
+    `target_fps`, letterboxes sampled frames directly on GPU into a fixed
+    `(3, in_h, in_w)` tensor, and deposits them into per-camera 1-slot
+    drop-oldest `LatestFrameSlot`s with a CUDA Event handoff.
+  - Thread B (Inference/Tracker/Writer): drains ready slots in round-robin
+    batches, waits on CUDA Events without CPU-GPU stalls, runs batched PyTorch
+    YOLO detection + GPU NMS, updates per-camera `ObjectTracker`s, and writes
+    `TrackConfirmed`/`TrackUpdated`/`TrackClosed`/`Metrics` events to stdout.
 """
 
 from __future__ import annotations
 
 import argparse
-import sys
+import contextlib
+import math
+import queue
+import threading
+import time
 from dataclasses import dataclass, field
-from typing import BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Protocol
 
 from .protocol import (
     CameraRemovedMessage,
@@ -20,177 +31,554 @@ from .protocol import (
     ProtocolError,
     ReadyEvent,
     ShutdownMessage,
-    TrackEvent,
-    WireBBox,
-    WireTrackObservation,
-    WireTrackPayload,
-    open_protocol_streams,
     read_inbound_frame,
+    open_protocol_streams,
     write_worker_event_frame,
 )
+from .tracker import ObjectTracker, TrackerConfig
+
+if TYPE_CHECKING:
+    import torch
+
+    from .detector import DetectorConfig, LetterboxTransform, ObjectDetector
 
 
 @dataclass(slots=True)
-class SkeletonWorkerConfig:
-    """Configuration for the integration-testing skeleton worker."""
+class ReadyFrame:
+    """Pre-letterboxed GPU frame waiting in a stream's 1-slot buffer."""
 
-    synthetic_track_packets: int = 0
-    metrics_interval_packets: int = 100
-    label: str = "person"
+    time_us: int
+    ready_wall_sec: float
+    tensor_chw: torch.Tensor
+    transform: LetterboxTransform
+    ready_event: Any = None
+
+
+class LatestFrameSlot:
+    """Thread-safe 1-slot drop-oldest buffer for a single camera stream."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._item: ReadyFrame | None = None
+
+    def put(self, item: ReadyFrame) -> bool:
+        """Deposit a new latest frame. Returns True if an unread frame was dropped."""
+        with self._lock:
+            overwrote = self._item is not None
+            self._item = item
+            return overwrote
+
+    def take(self) -> ReadyFrame | None:
+        """Atomically take the latest frame if one is waiting."""
+        with self._lock:
+            item = self._item
+            self._item = None
+            return item
 
 
 @dataclass(slots=True)
-class _SyntheticCameraState:
-    packets_seen: int = 0
-    active_track: WireTrackPayload | None = None
+class GpuWorkerConfig:
+    """Configuration for the live GPU analysis worker."""
+
+    target_fps: float = 5.0
+    max_batch_size: int = 16
+    batch_wait_ms: float = 2.0
+    metrics_interval_sec: float = 5.0
+    gpu_id: int = 0
+    detector: DetectorConfig | None = None
+    tracker: TrackerConfig = field(default_factory=TrackerConfig)
 
 
-class SkeletonWorker:
-    """Zero-GPU worker implementing the full EXOPTICON stdin/stdout protocol.
+class PacketDecoder(Protocol):
+    """Per-camera packet decoder yielding `(frame_chw_uint8, utc_us)` pairs."""
 
-    When `synthetic_track_packets > 0`, emits a deterministic synthetic track
-    lifecycle (`track_confirmed` at packet N, `track_updated` on subsequent
-    packets, and `track_closed` on `camera_removed` or `shutdown`) so
-    EXOPTICON integration can be verified end-to-end without a GPU.
-    """
+    def decode(
+        self, payload: bytes, codec: str, utc_us: int
+    ) -> list[tuple[torch.Tensor, int]]: ...
 
-    def __init__(self, config: SkeletonWorkerConfig | None = None) -> None:
-        self.config = config or SkeletonWorkerConfig()
-        self._next_track_id = 1
-        self._cameras: dict[str, _SyntheticCameraState] = {}
-        self._total_packets = 0
+    def close(self) -> None: ...
 
-    def _active_track_count(self) -> int:
-        return sum(1 for st in self._cameras.values() if st.active_track is not None)
 
-    def _emit_metrics(self, out_stream: BinaryIO) -> None:
+class NvdecPacketDecoder:
+    """Per-camera NVDEC decoder accepting raw Annex-B H.264/H.265 packet bytes."""
+
+    def __init__(self, codec: str, *, gpu_id: int = 0) -> None:
+        import PyNvVideoCodec as nvc
+
+        self._nvc = nvc
+        nv_codec = self._resolve_codec(nvc, codec.lower())
+        self._decoder = nvc.CreateDecoder(
+            gpuid=gpu_id,
+            codec=nv_codec,
+            cudacontext=0,
+            cudastream=0,
+            usedevicememory=True,
+            outputColorType=nvc.OutputColorType.RGBP,
+        )
+
+    @staticmethod
+    def _resolve_codec(nvc: Any, codec: str) -> Any:
+        mapping = {
+            "h264": nvc.cudaVideoCodec.H264,
+            "avc": nvc.cudaVideoCodec.H264,
+            "h265": nvc.cudaVideoCodec.HEVC,
+            "hevc": nvc.cudaVideoCodec.HEVC,
+            "av1": nvc.cudaVideoCodec.AV1,
+        }
+        if codec not in mapping:
+            raise ValueError(f"Unsupported video codec for NVDEC: {codec!r}")
+        return mapping[codec]
+
+    def decode(
+        self, payload: bytes, codec: str, utc_us: int
+    ) -> list[tuple[torch.Tensor, int]]:
+        if not payload:
+            return []
+        import numpy as np
+        import torch
+
+        # Keep numpy buffer alive across the C++ Decode() call.
+        arr = np.frombuffer(payload, dtype=np.uint8)
+        pkt = self._nvc.PacketData()
+        pkt.bsl_data = int(arr.ctypes.data)
+        pkt.bsl = int(arr.size)
+        pkt.pts = int(utc_us)
+        pkt.dts = int(utc_us)
+
+        frames = self._decoder.Decode(pkt)
+        out: list[tuple[torch.Tensor, int]] = []
+        for frame in frames:
+            frame_utc_us = int(frame.getPTS()) or utc_us
+            tensor = torch.from_dlpack(frame)
+            if len(frames) > 1:
+                tensor = tensor.clone()
+            out.append((tensor, frame_utc_us))
+        return out
+
+    def close(self) -> None:
+        self._decoder = None
+
+
+@dataclass(slots=True)
+class _CameraDecodeState:
+    camera_name: str
+    decoder: PacketDecoder
+    slot: LatestFrameSlot
+    next_sample_us: int | None = None
+
+    def should_sample(self, time_us: int, min_step_us: int) -> bool:
+        if min_step_us <= 0:
+            return True
+        if self.next_sample_us is None:
+            self.next_sample_us = time_us + min_step_us
+            return True
+        if time_us < self.next_sample_us - 100:
+            return False
+        while self.next_sample_us <= time_us + 100:
+            self.next_sample_us += min_step_us
+        return True
+
+
+@dataclass(slots=True)
+class _CameraTrackState:
+    tracker: ObjectTracker
+    last_time_us: int
+    last_wall_sec: float
+
+
+@dataclass(slots=True)
+class _InferenceState:
+    out_stream: BinaryIO
+    use_cuda: bool
+    track_states: dict[str, _CameraTrackState] = field(default_factory=dict)
+    analyzed_frames: int = 0
+    window_latencies_ms: list[float] = field(default_factory=list)
+    last_metrics_wall: float = field(default_factory=time.perf_counter)
+    rr_cursor: int = 0
+
+
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    rank = (pct / 100.0) * (len(sorted_vals) - 1)
+    lo = int(math.floor(rank))
+    hi = min(len(sorted_vals) - 1, lo + 1)
+    frac = rank - lo
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
+
+
+class GpuAnalysisWorker:
+    """Live worker running NVDEC + batched PyTorch YOLO + per-camera tracking."""
+
+    def __init__(
+        self,
+        config: GpuWorkerConfig | None = None,
+        *,
+        detector: ObjectDetector | None = None,
+        decoder_factory: Callable[[str], PacketDecoder] | None = None,
+    ) -> None:
+        from .detector import DetectorConfig, YoloDetector
+
+        self.config = config or GpuWorkerConfig()
+        self._detector_cfg = self.config.detector or DetectorConfig()
+        self.detector: ObjectDetector = detector or YoloDetector(self._detector_cfg)
+        self._decoder_factory = decoder_factory or (
+            lambda codec: NvdecPacketDecoder(codec, gpu_id=self.config.gpu_id)
+        )
+
+        self._slots_lock = threading.Lock()
+        self._slots: dict[str, LatestFrameSlot] = {}
+        self._ready_signal = threading.Event()
+        self._stop_event = threading.Event()
+        self._control_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+
+        self._stats_lock = threading.Lock()
+        self._decoded_frames = 0
+        self._dropped_frames = 0
+
+        self._cameras: dict[str, _CameraDecodeState] = {}
+        self._decode_cuda_stream: Any = None
+
+    def _use_cuda(self) -> bool:
+        import torch
+
+        return torch.cuda.is_available() and self._detector_cfg.device.startswith("cuda")
+
+    def _post_control(self, kind: str, arg: str) -> None:
+        self._control_queue.put((kind, arg))
+        self._ready_signal.set()
+
+    # --- Thread B (inference, tracking, stdout writer) ---
+
+    def _emit_metrics(self, state: _InferenceState) -> None:
+        with self._stats_lock:
+            decoded = self._decoded_frames
+            dropped = self._dropped_frames
+        active_tracks = sum(
+            st.tracker.active_confirmed_count for st in state.track_states.values()
+        )
+        sorted_lat = sorted(state.window_latencies_ms)
         write_worker_event_frame(
-            out_stream,
+            state.out_stream,
             MetricsEvent(
-                decoded_frames=self._total_packets,
-                analyzed_frames=self._total_packets,
-                dropped_frames=0,
-                active_tracks=self._active_track_count(),
-                inference_latency_p50_ms=0.0,
-                inference_latency_p95_ms=0.0,
+                decoded_frames=decoded,
+                analyzed_frames=state.analyzed_frames,
+                dropped_frames=dropped,
+                active_tracks=active_tracks,
+                inference_latency_p50_ms=round(_percentile(sorted_lat, 50.0), 2),
+                inference_latency_p95_ms=round(_percentile(sorted_lat, 95.0), 2),
             ),
         )
 
-    def _close_camera_track(self, camera_name: str, out_stream: BinaryIO) -> None:
-        state = self._cameras.get(camera_name)
-        if state is None or state.active_track is None:
+    def _finalize_camera_tracker(self, state: _InferenceState, camera_name: str) -> None:
+        cam_state = state.track_states.pop(camera_name, None)
+        if cam_state is None:
             return
-        track = state.active_track
-        state.active_track = None
-        write_worker_event_frame(
-            out_stream,
-            TrackEvent(kind="track_closed", track=track),
+        cam_state.tracker.finalize()
+        for ev in cam_state.tracker.drain_events():
+            write_worker_event_frame(state.out_stream, ev)
+
+    def _drain_control_commands(self, state: _InferenceState) -> None:
+        while True:
+            try:
+                cmd_kind, arg = self._control_queue.get_nowait()
+            except queue.Empty:
+                return
+
+            if cmd_kind == "camera_removed":
+                self._finalize_camera_tracker(state, arg)
+                write_worker_event_frame(
+                    state.out_stream,
+                    LogEvent(level="info", message=f"removed camera state for {arg}"),
+                )
+            elif cmd_kind == "log_error":
+                write_worker_event_frame(
+                    state.out_stream, LogEvent(level="error", message=arg)
+                )
+            elif cmd_kind == "log_warn":
+                write_worker_event_frame(
+                    state.out_stream, LogEvent(level="warn", message=arg)
+                )
+
+    def _take_next_batch(
+        self, state: _InferenceState
+    ) -> list[tuple[str, ReadyFrame]]:
+        with self._slots_lock:
+            slot_entries = list(self._slots.items())
+        if not slot_entries:
+            return []
+
+        count = len(slot_entries)
+        state.rr_cursor %= count
+        batch: list[tuple[str, ReadyFrame]] = []
+
+        for step in range(count):
+            idx = (state.rr_cursor + step) % count
+            cam_name, slot = slot_entries[idx]
+            item = slot.take()
+            if item is None:
+                continue
+            batch.append((cam_name, item))
+            if len(batch) >= self.config.max_batch_size:
+                state.rr_cursor = (idx + 1) % count
+                return batch
+
+        state.rr_cursor = (state.rr_cursor + 1) % count
+        return batch
+
+    def _run_batch(
+        self,
+        state: _InferenceState,
+        batch_items: list[tuple[str, ReadyFrame]],
+    ) -> None:
+        import torch
+
+        if state.use_cuda:
+            cur_stream = torch.cuda.current_stream(device=self.config.gpu_id)
+            for _, item in batch_items:
+                if item.ready_event is not None:
+                    cur_stream.wait_event(item.ready_event)
+
+        batch_tensor = torch.stack(
+            [item.tensor_chw for _, item in batch_items], dim=0
         )
+        transforms = [item.transform for _, item in batch_items]
+        batch_dets = self.detector.detect_prepped_batch(batch_tensor, transforms)
+        t_done = time.perf_counter()
+        state.analyzed_frames += len(batch_items)
 
-    def _handle_packet(self, msg: PacketMessage, out_stream: BinaryIO) -> None:
-        self._total_packets += 1
-        state = self._cameras.setdefault(msg.camera_name, _SyntheticCameraState())
-        state.packets_seen += 1
-
-        threshold = self.config.synthetic_track_packets
-        if threshold > 0:
-            bbox = WireBBox(x1=100.0, y1=120.0, x2=260.0, y2=440.0)
-            obs = WireTrackObservation(
-                time_us=msg.utc_us,
-                confidence=0.9,
-                bbox=bbox,
-            )
-            if state.active_track is None and state.packets_seen >= threshold:
-                track_id = self._next_track_id
-                self._next_track_id += 1
-                track = WireTrackPayload(
-                    camera_name=msg.camera_name,
-                    worker_track_id=track_id,
-                    label=self.config.label,
-                    start_time_us=msg.utc_us,
-                    confirmed_time_us=msg.utc_us,
-                    end_time_us=msg.utc_us,
-                    detection_count=state.packets_seen,
-                    max_confidence=0.9,
-                    mean_confidence=0.9,
-                    best_frame_time_us=msg.utc_us,
-                    best_bbox=bbox,
-                    observations=[obs],
+        for (cam_name, item), dets in zip(batch_items, batch_dets):
+            state.window_latencies_ms.append((t_done - item.ready_wall_sec) * 1000.0)
+            cam_state = state.track_states.get(cam_name)
+            if cam_state is None:
+                cam_state = _CameraTrackState(
+                    tracker=ObjectTracker(
+                        cam_name,
+                        item.transform.orig_w,
+                        item.transform.orig_h,
+                        self.config.tracker,
+                    ),
+                    last_time_us=item.time_us,
+                    last_wall_sec=t_done,
                 )
-                state.active_track = track
-                write_worker_event_frame(
-                    out_stream,
-                    TrackEvent(kind="track_confirmed", track=track),
-                )
-            elif state.active_track is not None:
-                track = state.active_track
-                track.end_time_us = msg.utc_us
-                track.detection_count = state.packets_seen
-                track.observations.append(obs)
-                write_worker_event_frame(
-                    out_stream,
-                    TrackEvent(kind="track_updated", track=track),
-                )
+                state.track_states[cam_name] = cam_state
+            else:
+                cam_state.last_time_us = max(cam_state.last_time_us, item.time_us)
+                cam_state.last_wall_sec = t_done
 
-        interval = self.config.metrics_interval_packets
-        if interval > 0 and self._total_packets % interval == 0:
-            self._emit_metrics(out_stream)
+            cam_state.tracker.update(item.time_us, dets)
+            for ev in cam_state.tracker.drain_events():
+                write_worker_event_frame(state.out_stream, ev)
 
-    def run(self, in_stream: BinaryIO, out_stream: BinaryIO) -> int:
-        write_worker_event_frame(out_stream, ReadyEvent(model="skeleton"))
+    def _expire_idle_tracks(self, state: _InferenceState, now_wall: float) -> None:
+        max_age = self.config.tracker.confirmed_max_age_sec
+        for cam_state in state.track_states.values():
+            if cam_state.tracker.active_confirmed_count == 0:
+                continue
+            idle_sec = now_wall - cam_state.last_wall_sec
+            if idle_sec <= max_age:
+                continue
+            synthetic_us = cam_state.last_time_us + int(round(idle_sec * 1_000_000.0))
+            cam_state.tracker.expire(synthetic_us)
+            for ev in cam_state.tracker.drain_events():
+                write_worker_event_frame(state.out_stream, ev)
+
+    def _maybe_emit_periodic_metrics(
+        self, state: _InferenceState, now_wall: float
+    ) -> None:
+        interval = self.config.metrics_interval_sec
+        if interval <= 0.0 or (now_wall - state.last_metrics_wall) < interval:
+            return
+        self._emit_metrics(state)
+        state.window_latencies_ms.clear()
+        state.last_metrics_wall = now_wall
+
+    def _inference_loop(
+        self, out_stream: BinaryIO, error_box: list[BaseException]
+    ) -> None:
+        state = _InferenceState(out_stream=out_stream, use_cuda=self._use_cuda())
+        wait_sec = max(0.0, self.config.batch_wait_ms / 1000.0)
 
         try:
             while True:
+                self._drain_control_commands(state)
+
+                batch_items = self._take_next_batch(state)
+                if batch_items:
+                    self._run_batch(state, batch_items)
+                    continue
+
+                now = time.perf_counter()
+                self._expire_idle_tracks(state, now)
+                self._maybe_emit_periodic_metrics(state, now)
+
+                if self._stop_event.is_set() and self._control_queue.empty():
+                    break
+
+                if self._ready_signal.wait(timeout=0.1):
+                    self._ready_signal.clear()
+                    if wait_sec > 0.0 and not self._stop_event.is_set():
+                        time.sleep(wait_sec)
+
+            for cam_name in list(state.track_states.keys()):
+                self._finalize_camera_tracker(state, cam_name)
+            self._emit_metrics(state)
+        except BaseException as exc:
+            error_box.append(exc)
+
+    # --- Thread A (stdin reader, NVDEC decode, GPU letterbox) ---
+
+    def _handle_camera_removed(self, camera_name: str) -> None:
+        cam = self._cameras.pop(camera_name, None)
+        if cam is not None:
+            with self._slots_lock:
+                self._slots.pop(camera_name, None)
+            cam.decoder.close()
+        self._post_control("camera_removed", camera_name)
+
+    def _get_or_open_camera(
+        self, camera_name: str, codec: str
+    ) -> _CameraDecodeState | None:
+        cam = self._cameras.get(camera_name)
+        if cam is not None:
+            return cam
+        try:
+            decoder = self._decoder_factory(codec)
+        except Exception as exc:
+            self._post_control(
+                "log_error",
+                f"failed to open decoder for {camera_name} ({codec}): {exc}",
+            )
+            return None
+
+        slot = LatestFrameSlot()
+        cam = _CameraDecodeState(
+            camera_name=camera_name,
+            decoder=decoder,
+            slot=slot,
+        )
+        self._cameras[camera_name] = cam
+        with self._slots_lock:
+            self._slots[camera_name] = slot
+        return cam
+
+    def _letterbox_frame(
+        self, raw_chw: torch.Tensor
+    ) -> tuple[torch.Tensor, LetterboxTransform, Any]:
+        import torch
+
+        from .detector import letterbox_to_fixed_gpu
+
+        in_h, in_w = self.detector.input_hw
+        stream = self._decode_cuda_stream
+        stream_ctx = (
+            torch.cuda.stream(stream) if stream is not None else contextlib.nullcontext()
+        )
+        with torch.inference_mode(), stream_ctx:
+            prepped, tf = letterbox_to_fixed_gpu(
+                raw_chw,
+                in_h,
+                in_w,
+                dtype=self.detector.input_dtype,
+            )
+            ev = None
+            if stream is not None:
+                ev = torch.cuda.Event()
+                ev.record(stream)
+        return prepped, tf, ev
+
+    def _handle_packet(self, msg: PacketMessage, min_step_us: int) -> None:
+        cam = self._get_or_open_camera(msg.camera_name, msg.codec)
+        if cam is None:
+            return
+        try:
+            decoded = cam.decoder.decode(msg.payload, msg.codec, msg.utc_us)
+        except Exception as exc:
+            self._post_control("log_warn", f"decode error on {msg.camera_name}: {exc}")
+            return
+
+        for raw_chw, frame_utc_us in decoded:
+            with self._stats_lock:
+                self._decoded_frames += 1
+
+            if not cam.should_sample(frame_utc_us, min_step_us):
+                continue
+
+            prepped, tf, ev = self._letterbox_frame(raw_chw)
+            overwrote = cam.slot.put(
+                ReadyFrame(
+                    time_us=frame_utc_us,
+                    ready_wall_sec=time.perf_counter(),
+                    tensor_chw=prepped,
+                    transform=tf,
+                    ready_event=ev,
+                )
+            )
+            if overwrote:
+                with self._stats_lock:
+                    self._dropped_frames += 1
+            self._ready_signal.set()
+
+    def run(self, in_stream: BinaryIO, out_stream: BinaryIO) -> int:
+        import torch
+
+        self.detector.warmup(min(self.config.max_batch_size, 4))
+        write_worker_event_frame(
+            out_stream, ReadyEvent(model=self._detector_cfg.model_name)
+        )
+
+        self._decode_cuda_stream = (
+            torch.cuda.Stream(device=self.config.gpu_id) if self._use_cuda() else None
+        )
+        min_step_us = (
+            int(round(1_000_000.0 / self.config.target_fps))
+            if self.config.target_fps > 0.0
+            else 0
+        )
+
+        infer_errors: list[BaseException] = []
+        infer_thread = threading.Thread(
+            target=self._inference_loop,
+            args=(out_stream, infer_errors),
+            name="analysis-inference",
+            daemon=True,
+        )
+        infer_thread.start()
+
+        exit_code = 0
+        try:
+            while not infer_errors:
                 msg = read_inbound_frame(in_stream)
                 if msg is None or isinstance(msg, ShutdownMessage):
                     break
-                if isinstance(msg, PacketMessage):
-                    self._handle_packet(msg, out_stream)
-                elif isinstance(msg, CameraRemovedMessage):
-                    self._close_camera_track(msg.camera_name, out_stream)
-                    self._cameras.pop(msg.camera_name, None)
-                    write_worker_event_frame(
-                        out_stream,
-                        LogEvent(
-                            level="info",
-                            message=f"removed camera state for {msg.camera_name}",
-                        ),
-                    )
+                if isinstance(msg, CameraRemovedMessage):
+                    self._handle_camera_removed(msg.camera_name)
+                elif isinstance(msg, PacketMessage):
+                    self._handle_packet(msg, min_step_us)
         except ProtocolError as exc:
-            write_worker_event_frame(
-                out_stream,
-                LogEvent(level="error", message=f"protocol error: {exc}"),
-            )
-            return 1
+            self._post_control("log_error", f"protocol error: {exc}")
+            exit_code = 1
+        finally:
+            self._stop_event.set()
+            self._ready_signal.set()
+            infer_thread.join(timeout=10.0)
+            for cam in self._cameras.values():
+                cam.decoder.close()
+            self._cameras.clear()
 
-        # Flush any active tracks cleanly on shutdown / EOF.
-        for camera_name in list(self._cameras.keys()):
-            self._close_camera_track(camera_name, out_stream)
-        self._emit_metrics(out_stream)
-        return 0
+        if infer_errors:
+            raise infer_errors[0]
+        return exit_code
 
 
-def build_worker_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="exopticon-analysis worker",
-        description="Run the EXOPTICON stdin/stdout analysis worker process.",
-    )
+def add_worker_args(parser: argparse.ArgumentParser) -> None:
+    """Register standard live worker CLI arguments on `parser`."""
     parser.add_argument(
-        "--skeleton",
-        action="store_true",
-        help="Run zero-GPU skeleton mode for EXOPTICON integration testing.",
-    )
-    parser.add_argument(
-        "--synthetic-track-packets",
-        type=int,
-        default=0,
-        help="In skeleton mode, emit a synthetic track after N packets per camera (0 disables).",
-    )
-    parser.add_argument(
-        "--metrics-interval-packets",
-        type=int,
-        default=100,
-        help="In skeleton mode, emit a metrics event every N packets (default: 100).",
+        "--model",
+        default="yolo11s.pt",
+        help="Ultralytics YOLO model checkpoint (default: yolo11s.pt).",
     )
     parser.add_argument(
         "--label",
@@ -198,43 +586,72 @@ def build_worker_parser() -> argparse.ArgumentParser:
         help="Primary object label (default: person).",
     )
     parser.add_argument(
-        "--model",
-        default="yolo11s.pt",
-        help="Detector model (.engine TensorRT or .pt PyTorch; default: yolo11s.pt).",
+        "--imgsz",
+        type=int,
+        default=960,
+        help="Detector long-edge size (default: 960).",
     )
-    parser.add_argument("--imgsz", type=int, default=960, help="Detector long-edge size (default: 960).")
-    parser.add_argument("--target-fps", type=float, default=5.0, help="Target analysis FPS per camera (default: 5.0).")
-    parser.add_argument("--max-batch-size", type=int, default=16, help="Maximum GPU batch size (default: 16).")
-    parser.add_argument("--batch-wait-ms", type=float, default=2.0, help="Batch coalescing window in ms (default: 2.0).")
-    parser.add_argument("--conf", type=float, default=0.35, help="Detector confidence threshold (default: 0.35).")
-    parser.add_argument("--confirm-hits", type=int, default=3, help="Min detections to confirm a track (default: 3).")
-    parser.add_argument("--confirm-peak-conf", type=float, default=0.45, help="Min peak confidence to confirm a track (default: 0.45).")
-    parser.add_argument("--metrics-interval-sec", type=float, default=5.0, help="Seconds between metrics events (default: 5.0).")
-    parser.add_argument("--fp32", action="store_true", help="Disable FP16 inference and use FP32.")
-    parser.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU index (default: 0).")
-    return parser
+    parser.add_argument(
+        "--target-fps",
+        type=float,
+        default=5.0,
+        help="Target analysis FPS per camera (default: 5.0).",
+    )
+    parser.add_argument(
+        "--max-batch-size",
+        type=int,
+        default=16,
+        help="Maximum GPU batch size (default: 16).",
+    )
+    parser.add_argument(
+        "--batch-wait-ms",
+        type=float,
+        default=2.0,
+        help="Batch coalescing window in ms (default: 2.0).",
+    )
+    parser.add_argument(
+        "--conf",
+        type=float,
+        default=0.35,
+        help="Detector confidence threshold (default: 0.35).",
+    )
+    parser.add_argument(
+        "--confirm-hits",
+        type=int,
+        default=3,
+        help="Min detections to confirm a track (default: 3).",
+    )
+    parser.add_argument(
+        "--confirm-peak-conf",
+        type=float,
+        default=0.45,
+        help="Min peak confidence to confirm a track (default: 0.45).",
+    )
+    parser.add_argument(
+        "--metrics-interval-sec",
+        type=float,
+        default=5.0,
+        help="Seconds between metrics events (default: 5.0).",
+    )
+    parser.add_argument(
+        "--fp32",
+        action="store_true",
+        help="Disable FP16 inference and use FP32.",
+    )
+    parser.add_argument(
+        "--gpu-id",
+        type=int,
+        default=0,
+        help="CUDA GPU index (default: 0).",
+    )
 
 
-def run_worker_cli(argv: list[str] | None = None) -> int:
-    args = build_worker_parser().parse_args(argv)
-
-    # Claim FD 0/1 for binary protocol I/O and redirect stdout -> stderr BEFORE
-    # importing torch/tensorrt/PyNvVideoCodec so native banners never corrupt framing.
+def run_worker_from_args(args: argparse.Namespace) -> int:
+    """Claim stdin/stdout for binary protocol I/O and run `GpuAnalysisWorker`."""
+    # Redirect FD 1 -> stderr BEFORE importing torch/ultralytics/PyNvVideoCodec.
     proto_in, proto_out = open_protocol_streams()
     try:
-        if args.skeleton:
-            worker = SkeletonWorker(
-                SkeletonWorkerConfig(
-                    synthetic_track_packets=args.synthetic_track_packets,
-                    metrics_interval_packets=args.metrics_interval_packets,
-                    label=args.label,
-                )
-            )
-            return worker.run(proto_in, proto_out)
-
         from .detector import DetectorConfig
-        from .gpu_worker import GpuAnalysisWorker, GpuWorkerConfig
-        from .tracker import TrackerConfig
 
         cfg = GpuWorkerConfig(
             target_fps=args.target_fps,
@@ -259,6 +676,15 @@ def run_worker_cli(argv: list[str] | None = None) -> int:
     finally:
         proto_in.close()
         proto_out.close()
+
+
+def run_worker_cli(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="exopticon-analysis worker",
+        description="Run the EXOPTICON stdin/stdout analysis worker process.",
+    )
+    add_worker_args(parser)
+    return run_worker_from_args(parser.parse_args(argv))
 
 
 if __name__ == "__main__":

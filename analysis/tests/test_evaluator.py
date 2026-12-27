@@ -5,13 +5,16 @@ from __future__ import annotations
 from pathlib import Path
 
 from exopticon_analysis.evaluator import (
+    ClipResult,
     GroundTruthInterval,
     GroundTruthManifest,
     evaluate_clip,
     load_ground_truth,
     summarize_evaluations,
 )
-from exopticon_analysis.models import BBox, BestFrame, ClipResult, StageTimings, Track
+from exopticon_analysis.protocol import BBox, TrackPayload
+
+BASE_US = 1_766_500_000_000_000
 
 
 def _make_track(
@@ -20,31 +23,30 @@ def _make_track(
     end: float,
     confirmed_sec: float | None = None,
     label: str = "person",
-) -> Track:
-    return Track(
-        track_id=track_id,
+) -> TrackPayload:
+    conf = confirmed_sec if confirmed_sec is not None else start + 0.4
+    return TrackPayload(
+        camera_name="cam",
+        worker_track_id=track_id,
         label=label,
-        confirmed=True,
-        start_sec=start,
-        confirmed_sec=confirmed_sec if confirmed_sec is not None else start + 0.4,
-        end_sec=end,
+        start_time_us=BASE_US + int(round(start * 1_000_000)),
+        confirmed_time_us=BASE_US + int(round(conf * 1_000_000)),
+        end_time_us=BASE_US + int(round(end * 1_000_000)),
         detection_count=5,
         max_confidence=0.85,
         mean_confidence=0.78,
-        best_frame=BestFrame(start, 1, 0.85, BBox(0, 0, 100, 200)),
+        best_frame_time_us=BASE_US + int(round(start * 1_000_000)),
+        best_bbox=BBox(0, 0, 100, 200),
     )
 
 
-def _make_result(clip_name: str, tracks: list[Track]) -> ClipResult:
+def _make_result(clip_name: str, tracks: list[TrackPayload]) -> ClipResult:
     return ClipResult(
         clip_name=clip_name,
-        clip_path=clip_name,
-        width=1920,
-        height=1080,
         duration_sec=120.0,
+        wall_sec=5.0,
+        base_utc_us=BASE_US,
         tracks=tracks,
-        tentative_discarded=0,
-        timings=StageTimings(),
     )
 
 

@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(AnalysisWorkerSpec::parse_command_line("   \t\n  "), None);
         assert_eq!(
             AnalysisWorkerSpec::parse_command_line(
-                "uv run --directory analysis exopticon-analysis worker --skeleton"
+                "uv run --directory analysis exopticon-analysis worker --model yolo11s.pt"
             ),
             Some(AnalysisWorkerSpec {
                 program: "uv".to_string(),
@@ -458,7 +458,8 @@ mod tests {
                     "analysis".to_string(),
                     "exopticon-analysis".to_string(),
                     "worker".to_string(),
-                    "--skeleton".to_string(),
+                    "--model".to_string(),
+                    "yolo11s.pt".to_string(),
                 ],
             })
         );

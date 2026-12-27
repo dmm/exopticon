@@ -8,7 +8,31 @@ from typing import Any
 
 import yaml
 
-from .models import ClipResult, Track
+from .protocol import TrackPayload
+
+
+@dataclass(slots=True)
+class ClipResult:
+    """Replay output for a single video clip."""
+
+    clip_name: str
+    duration_sec: float
+    wall_sec: float
+    base_utc_us: int
+    tracks: list[TrackPayload]
+    decoded_frames: int = 0
+    analyzed_frames: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "clip_name": self.clip_name,
+            "duration_sec": round(self.duration_sec, 3),
+            "wall_sec": round(self.wall_sec, 3),
+            "decoded_frames": self.decoded_frames,
+            "analyzed_frames": self.analyzed_frames,
+            "confirmed_track_count": len(self.tracks),
+            "tracks": [t.to_dict() for t in self.tracks],
+        }
 
 
 @dataclass(slots=True)
@@ -99,29 +123,36 @@ def load_ground_truth(path: Path) -> GroundTruthManifest:
         if raw_intervals is None:
             clips[clip_name] = None
             continue
-        parsed: list[GroundTruthInterval] = []
-        for item in raw_intervals:
-            parsed.append(
-                GroundTruthInterval(
-                    start=float(item["start"]),
-                    end=float(item["end"]),
-                    label=str(item.get("label", "person")),
-                    optional=bool(item.get("optional", False)),
-                )
+        clips[clip_name] = [
+            GroundTruthInterval(
+                start=float(item["start"]),
+                end=float(item["end"]),
+                label=str(item.get("label", "person")),
+                optional=bool(item.get("optional", False)),
             )
-        clips[clip_name] = parsed
+            for item in raw_intervals
+        ]
 
     return GroundTruthManifest(tolerance_sec=tolerance, clips=clips)
 
 
+def _rel_sec(utc_us: int, base_utc_us: int) -> float:
+    return (utc_us - base_utc_us) / 1_000_000.0
+
+
 def _overlaps(
-    track: Track, interval: GroundTruthInterval, tolerance_sec: float
+    track: TrackPayload,
+    base_utc_us: int,
+    interval: GroundTruthInterval,
+    tolerance_sec: float,
 ) -> bool:
     if track.label != interval.label:
         return False
+    start_sec = _rel_sec(track.start_time_us, base_utc_us)
+    end_sec = _rel_sec(track.end_time_us, base_utc_us)
     return (
-        track.end_sec >= (interval.start - tolerance_sec)
-        and track.start_sec <= (interval.end + tolerance_sec)
+        end_sec >= (interval.start - tolerance_sec)
+        and start_sec <= (interval.end + tolerance_sec)
     )
 
 
@@ -146,15 +177,16 @@ def evaluate_clip(
     required_count = 0
 
     for gt in intervals:
-        covering = [t for t in result.tracks if _overlaps(t, gt, tol)]
+        covering = [
+            t for t in result.tracks if _overlaps(t, result.base_utc_us, gt, tol)
+        ]
         for t in covering:
-            matched_track_ids.add(t.track_id)
+            matched_track_ids.add(t.worker_track_id)
 
         alert_latency: float | None = None
         if covering:
             confirm_times = [
-                t.confirmed_sec if t.confirmed_sec is not None else t.start_sec
-                for t in covering
+                _rel_sec(t.confirmed_time_us, result.base_utc_us) for t in covering
             ]
             alert_latency = min(confirm_times) - gt.start
 
@@ -170,13 +202,15 @@ def evaluate_clip(
             IntervalMatch(
                 interval=gt,
                 matched=matched,
-                covering_track_ids=[t.track_id for t in covering],
+                covering_track_ids=[t.worker_track_id for t in covering],
                 alert_latency_sec=alert_latency,
             )
         )
 
     fp_track_ids = [
-        t.track_id for t in result.tracks if t.track_id not in matched_track_ids
+        t.worker_track_id
+        for t in result.tracks
+        if t.worker_track_id not in matched_track_ids
     ]
 
     return ClipEvaluation(

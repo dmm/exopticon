@@ -1,12 +1,19 @@
-"""Unit tests for the stdlib-only skeleton analysis worker."""
+"""Unit tests for GpuAnalysisWorker using synthetic packet decoders and stub detector."""
 
 from __future__ import annotations
 
 import io
+import os
+import threading
+import time
 
+import torch
+
+from exopticon_analysis.detector import DetectorConfig, LetterboxTransform
 from exopticon_analysis.protocol import (
+    BBox,
     CameraRemovedMessage,
-    LogEvent,
+    Detection,
     MetricsEvent,
     PacketMessage,
     ReadyEvent,
@@ -15,7 +22,50 @@ from exopticon_analysis.protocol import (
     encode_inbound_frame,
     read_worker_event_frame,
 )
-from exopticon_analysis.worker import SkeletonWorker, SkeletonWorkerConfig
+from exopticon_analysis.tracker import TrackerConfig
+from exopticon_analysis.worker import GpuAnalysisWorker, GpuWorkerConfig
+
+
+class _StubDecoder:
+    """Returns a bright or dark RGB tensor based on the first payload byte."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def decode(
+        self, payload: bytes, codec: str, utc_us: int
+    ) -> list[tuple[torch.Tensor, int]]:
+        val = int(payload[0]) if payload else 0
+        return [(torch.full((3, 108, 192), val, dtype=torch.uint8), utc_us)]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _IntensityStubDetector:
+    @property
+    def input_hw(self) -> tuple[int, int]:
+        return (64, 96)
+
+    @property
+    def input_dtype(self) -> torch.dtype:
+        return torch.float32
+
+    def warmup(self, batch_size: int = 1) -> None:
+        return None
+
+    def detect_prepped_batch(
+        self,
+        prepped_bchw: torch.Tensor,
+        transforms: list[LetterboxTransform],
+    ) -> list[list[Detection]]:
+        out: list[list[Detection]] = []
+        for i in range(int(prepped_bchw.shape[0])):
+            if prepped_bchw[i].float().mean().item() > 0.5:
+                out.append([Detection("person", 0.9, BBox(10.0, 20.0, 80.0, 100.0))])
+            else:
+                out.append([])
+        return out
 
 
 def _drain_events(buf: io.BytesIO) -> list[object]:
@@ -29,52 +79,108 @@ def _drain_events(buf: io.BytesIO) -> list[object]:
     return events
 
 
-def test_skeleton_worker_emits_ready_metrics_and_exits_cleanly_on_shutdown() -> None:
-    inbound = io.BytesIO(
-        encode_inbound_frame(PacketMessage("front", "h264", 90_000, 66_667, 1000, b"\x00\x01"))
-        + encode_inbound_frame(PacketMessage("front", "h264", 96_000, 66_667, 2000, b"\x00\x02"))
-        + encode_inbound_frame(ShutdownMessage())
-    )
+def test_gpu_analysis_worker_decodes_subsamples_tracks_and_closes_on_removal_and_shutdown() -> None:
+    decoders: list[_StubDecoder] = []
+
+    def make_decoder(_codec: str) -> _StubDecoder:
+        dec = _StubDecoder()
+        decoders.append(dec)
+        return dec
+
+    base_us = 1_766_500_000_000_000
+    r_fd, w_fd = os.pipe()
+    in_stream = os.fdopen(r_fd, "rb", buffering=0)
+    writer = os.fdopen(w_fd, "wb", buffering=0)
     outbound = io.BytesIO()
 
-    rc = SkeletonWorker(
-        SkeletonWorkerConfig(synthetic_track_packets=0, metrics_interval_packets=10)
-    ).run(inbound, outbound)
+    cfg = GpuWorkerConfig(
+        target_fps=5.0,
+        max_batch_size=4,
+        batch_wait_ms=0.0,
+        metrics_interval_sec=60.0,
+        detector=DetectorConfig(model_name="stub-yolo", device="cpu", half=False),
+        tracker=TrackerConfig(
+            confirm_min_hits=2,
+            confirm_min_peak_confidence=0.5,
+            update_interval_sec=0.3,
+        ),
+    )
+    worker = GpuAnalysisWorker(
+        cfg, detector=_IntensityStubDetector(), decoder_factory=make_decoder
+    )
+
+    def feed_packets() -> None:
+        try:
+            for i in range(3):
+                writer.write(
+                    encode_inbound_frame(
+                        PacketMessage(
+                            "front",
+                            "h264",
+                            i * 22_500,
+                            250_000,
+                            base_us + i * 250_000,
+                            bytes([220]),
+                        )
+                    )
+                )
+                writer.flush()
+                time.sleep(0.03)
+            writer.write(encode_inbound_frame(CameraRemovedMessage("front")))
+            writer.flush()
+            time.sleep(0.03)
+
+            for i in range(2):
+                writer.write(
+                    encode_inbound_frame(
+                        PacketMessage(
+                            "back",
+                            "h264",
+                            i * 22_500,
+                            250_000,
+                            base_us + (10 + i) * 250_000,
+                            bytes([220]),
+                        )
+                    )
+                )
+                writer.flush()
+                time.sleep(0.03)
+            writer.write(encode_inbound_frame(ShutdownMessage()))
+            writer.flush()
+        finally:
+            writer.close()
+
+    feeder = threading.Thread(target=feed_packets)
+    feeder.start()
+    try:
+        rc = worker.run(in_stream, outbound)
+    finally:
+        in_stream.close()
+        feeder.join(timeout=5.0)
 
     assert rc == 0
+    assert len(decoders) == 2
+    assert all(d.closed for d in decoders)
+
     events = _drain_events(outbound)
     assert isinstance(events[0], ReadyEvent)
-    assert events[0].model == "skeleton"
-    assert isinstance(events[-1], MetricsEvent)
-    assert events[-1].decoded_frames == 2
-    assert events[-1].active_tracks == 0
+    assert events[0].model == "stub-yolo"
 
-
-def test_skeleton_worker_synthetic_tracks_confirm_update_and_close_on_removal_and_shutdown() -> None:
-    inbound = io.BytesIO(
-        encode_inbound_frame(PacketMessage("front", "h264", 90_000, 66_667, 1_000, b"\x01"))
-        + encode_inbound_frame(PacketMessage("front", "h264", 96_000, 66_667, 2_000, b"\x02"))
-        + encode_inbound_frame(PacketMessage("front", "h264", 102_000, 66_667, 3_000, b"\x03"))
-        + encode_inbound_frame(CameraRemovedMessage("front"))
-        + encode_inbound_frame(PacketMessage("back", "h264", 90_000, 66_667, 4_000, b"\x04"))
-        + encode_inbound_frame(PacketMessage("back", "h264", 96_000, 66_667, 5_000, b"\x05"))
-        + encode_inbound_frame(ShutdownMessage())
-    )
-    outbound = io.BytesIO()
-
-    rc = SkeletonWorker(
-        SkeletonWorkerConfig(synthetic_track_packets=2, metrics_interval_packets=100)
-    ).run(inbound, outbound)
-
-    assert rc == 0
-    events = _drain_events(outbound)
     track_events = [e for e in events if isinstance(e, TrackEvent)]
+    front_kinds = [e.kind for e in track_events if e.track.camera_name == "front"]
+    back_kinds = [e.kind for e in track_events if e.track.camera_name == "back"]
+    assert front_kinds[0] == "track_confirmed"
+    assert front_kinds[-1] == "track_closed"
+    assert back_kinds == ["track_confirmed", "track_closed"]
 
-    assert [(e.kind, e.track.camera_name, e.track.detection_count) for e in track_events] == [
-        ("track_confirmed", "front", 2),
-        ("track_updated", "front", 3),
-        ("track_closed", "front", 3),
-        ("track_confirmed", "back", 2),
-        ("track_closed", "back", 2),
-    ]
-    assert any(isinstance(e, LogEvent) and "front" in e.message for e in events)
+    back_closed = [
+        e.track
+        for e in track_events
+        if e.track.camera_name == "back" and e.kind == "track_closed"
+    ][0]
+    assert back_closed.start_time_us == base_us + 10 * 250_000
+    assert back_closed.end_time_us == base_us + 11 * 250_000
+
+    assert isinstance(events[-1], MetricsEvent)
+    assert events[-1].decoded_frames == 5
+    assert events[-1].analyzed_frames == 5

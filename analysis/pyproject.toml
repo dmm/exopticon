@@ -1,16 +1,12 @@
 [project]
 name = "exopticon-analysis"
 version = "0.1.0"
-description = "GPU-resident video analysis prototyping and benchmarking harness for EXOPTICON"
+description = "GPU-resident video analysis worker and offline replay harness for EXOPTICON"
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.0",
-    "onnx>=1.17",
-    "onnxscript>=0.2",
-    "pillow>=10.0",
     "pynvvideocodec>=2.0",
     "pyyaml>=6.0",
-    "tensorrt>=10.0",
     "torch>=2.5",
     "ultralytics>=8.3",
 ]

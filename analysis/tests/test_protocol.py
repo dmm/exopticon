@@ -1,4 +1,4 @@
-"""Unit tests for the stdin/stdout wire protocol shared with EXOPTICON."""
+"""Unit tests for shared models and the stdin/stdout wire protocol."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import pytest
 from exopticon_analysis.protocol import (
     MAX_FRAME_BYTES,
     PROTOCOL_VERSION,
+    BBox,
     CameraRemovedMessage,
     LogEvent,
     MetricsEvent,
@@ -19,9 +20,8 @@ from exopticon_analysis.protocol import (
     ReadyEvent,
     ShutdownMessage,
     TrackEvent,
-    WireBBox,
-    WireTrackObservation,
-    WireTrackPayload,
+    TrackObservation,
+    TrackPayload,
     decode_inbound_body,
     decode_worker_event_body,
     encode_inbound_frame,
@@ -33,8 +33,8 @@ from exopticon_analysis.protocol import (
 )
 
 
-def _sample_track() -> WireTrackPayload:
-    return WireTrackPayload(
+def _sample_track() -> TrackPayload:
+    return TrackPayload(
         camera_name="backyard",
         worker_track_id=42,
         label="person",
@@ -45,12 +45,12 @@ def _sample_track() -> WireTrackPayload:
         max_confidence=0.91,
         mean_confidence=0.84,
         best_frame_time_us=1_766_500_002_000_000,
-        best_bbox=WireBBox(x1=120.5, y1=240.0, x2=310.25, y2=680.75),
+        best_bbox=BBox(x1=120.5, y1=240.0, x2=310.2, y2=680.8),
         observations=[
-            WireTrackObservation(
+            TrackObservation(
                 time_us=1_766_500_000_000_000,
                 confidence=0.78,
-                bbox=WireBBox(x1=100.0, y1=230.0, x2=290.0, y2=660.0),
+                bbox=BBox(x1=100.0, y1=230.0, x2=290.0, y2=660.0),
             )
         ],
     )
@@ -88,7 +88,7 @@ def test_all_inbound_messages_round_trip_with_raw_payload_bytes() -> None:
 def test_all_worker_events_round_trip_and_preserve_type_tags() -> None:
     track = _sample_track()
     cases = [
-        ("ready", ReadyEvent(model="yolo11s_960_b16_fp16.engine")),
+        ("ready", ReadyEvent(model="yolo11s.pt")),
         ("track_confirmed", TrackEvent(kind="track_confirmed", track=track)),
         ("track_updated", TrackEvent(kind="track_updated", track=track)),
         ("track_closed", TrackEvent(kind="track_closed", track=track)),
@@ -142,7 +142,7 @@ def test_unknown_worker_event_type_raises_protocol_error() -> None:
 
 
 def test_ready_event_uses_current_protocol_version() -> None:
-    frame = encode_worker_event_frame(ReadyEvent(model="skeleton"))
+    frame = encode_worker_event_frame(ReadyEvent(model="yolo11s.pt"))
     decoded = decode_worker_event_body(frame[4:])
     assert isinstance(decoded, ReadyEvent)
     assert decoded.protocol_version == PROTOCOL_VERSION

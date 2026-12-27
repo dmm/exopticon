@@ -1,4 +1,4 @@
-"""Length-delimited stdin/stdout wire protocol shared with EXOPTICON.
+"""Shared data models and length-delimited stdin/stdout wire protocol for EXOPTICON.
 
 Framing:
   - Inbound (EXOPTICON -> Worker, stdin):
@@ -28,17 +28,51 @@ class ProtocolError(ValueError):
 
 
 @dataclass(slots=True)
-class WireBBox:
+class BBox:
+    """Axis-aligned bounding box in original frame pixel coordinates."""
+
     x1: float
     y1: float
     x2: float
     y2: float
 
+    @property
+    def width(self) -> float:
+        return max(0.0, self.x2 - self.x1)
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.y2 - self.y1)
+
+    @property
+    def area(self) -> float:
+        return self.width * self.height
+
+    @property
+    def center(self) -> tuple[float, float]:
+        return ((self.x1 + self.x2) * 0.5, (self.y1 + self.y2) * 0.5)
+
+    def iou(self, other: BBox) -> float:
+        ix1 = max(self.x1, other.x1)
+        iy1 = max(self.y1, other.y1)
+        ix2 = min(self.x2, other.x2)
+        iy2 = min(self.y2, other.y2)
+        inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+        if inter <= 0.0:
+            return 0.0
+        union = self.area + other.area - inter
+        return inter / union if union > 0.0 else 0.0
+
     def to_dict(self) -> dict[str, float]:
-        return {"x1": self.x1, "y1": self.y1, "x2": self.x2, "y2": self.y2}
+        return {
+            "x1": round(self.x1, 1),
+            "y1": round(self.y1, 1),
+            "x2": round(self.x2, 1),
+            "y2": round(self.y2, 1),
+        }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> WireBBox:
+    def from_dict(cls, data: dict[str, Any]) -> BBox:
         return cls(
             x1=float(data["x1"]),
             y1=float(data["y1"]),
@@ -48,29 +82,42 @@ class WireBBox:
 
 
 @dataclass(slots=True)
-class WireTrackObservation:
+class Detection:
+    """Single-frame object detection output."""
+
+    label: str
+    confidence: float
+    bbox: BBox
+
+
+@dataclass(slots=True)
+class TrackObservation:
+    """Sampled observation along a track."""
+
     time_us: int
     confidence: float
-    bbox: WireBBox
+    bbox: BBox
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "time_us": self.time_us,
-            "confidence": self.confidence,
+            "confidence": round(self.confidence, 4),
             "bbox": self.bbox.to_dict(),
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> WireTrackObservation:
+    def from_dict(cls, data: dict[str, Any]) -> TrackObservation:
         return cls(
             time_us=int(data["time_us"]),
             confidence=float(data["confidence"]),
-            bbox=WireBBox.from_dict(data["bbox"]),
+            bbox=BBox.from_dict(data["bbox"]),
         )
 
 
 @dataclass(slots=True)
-class WireTrackPayload:
+class TrackPayload:
+    """Confirmed object track shared across tracking, wire protocol, and evaluation."""
+
     camera_name: str
     worker_track_id: int
     label: str
@@ -81,8 +128,8 @@ class WireTrackPayload:
     max_confidence: float
     mean_confidence: float
     best_frame_time_us: int
-    best_bbox: WireBBox
-    observations: list[WireTrackObservation] = field(default_factory=list)
+    best_bbox: BBox
+    observations: list[TrackObservation] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,15 +140,15 @@ class WireTrackPayload:
             "confirmed_time_us": self.confirmed_time_us,
             "end_time_us": self.end_time_us,
             "detection_count": self.detection_count,
-            "max_confidence": self.max_confidence,
-            "mean_confidence": self.mean_confidence,
+            "max_confidence": round(self.max_confidence, 4),
+            "mean_confidence": round(self.mean_confidence, 4),
             "best_frame_time_us": self.best_frame_time_us,
             "best_bbox": self.best_bbox.to_dict(),
             "observations": [obs.to_dict() for obs in self.observations],
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> WireTrackPayload:
+    def from_dict(cls, data: dict[str, Any]) -> TrackPayload:
         return cls(
             camera_name=str(data["camera_name"]),
             worker_track_id=int(data["worker_track_id"]),
@@ -113,9 +160,9 @@ class WireTrackPayload:
             max_confidence=float(data["max_confidence"]),
             mean_confidence=float(data["mean_confidence"]),
             best_frame_time_us=int(data["best_frame_time_us"]),
-            best_bbox=WireBBox.from_dict(data["best_bbox"]),
+            best_bbox=BBox.from_dict(data["best_bbox"]),
             observations=[
-                WireTrackObservation.from_dict(o) for o in data.get("observations", [])
+                TrackObservation.from_dict(o) for o in data.get("observations", [])
             ],
         )
 
@@ -179,7 +226,7 @@ class ReadyEvent:
 @dataclass(slots=True)
 class TrackEvent:
     kind: Literal["track_confirmed", "track_updated", "track_closed"]
-    track: WireTrackPayload
+    track: TrackPayload
 
     def to_dict(self) -> dict[str, Any]:
         d = self.track.to_dict()
@@ -299,7 +346,9 @@ def decode_inbound_body(body: bytes) -> InboundMessage:
         if msg_type == "shutdown":
             return ShutdownMessage()
     except (KeyError, TypeError, ValueError) as exc:
-        raise ProtocolError(f"invalid fields for inbound type {msg_type!r}: {exc}") from exc
+        raise ProtocolError(
+            f"invalid fields for inbound type {msg_type!r}: {exc}"
+        ) from exc
 
     raise ProtocolError(f"unknown inbound message type: {msg_type!r}")
 
@@ -357,7 +406,7 @@ def decode_worker_event_body(body: bytes) -> WorkerEvent:
                 model=str(data["model"]),
             )
         if ev_type in ("track_confirmed", "track_updated", "track_closed"):
-            return TrackEvent(kind=ev_type, track=WireTrackPayload.from_dict(data))
+            return TrackEvent(kind=ev_type, track=TrackPayload.from_dict(data))
         if ev_type == "metrics":
             return MetricsEvent(
                 decoded_frames=int(data["decoded_frames"]),
@@ -373,7 +422,9 @@ def decode_worker_event_body(body: bytes) -> WorkerEvent:
                 message=str(data["message"]),
             )
     except (KeyError, TypeError, ValueError) as exc:
-        raise ProtocolError(f"invalid fields for worker event {ev_type!r}: {exc}") from exc
+        raise ProtocolError(
+            f"invalid fields for worker event {ev_type!r}: {exc}"
+        ) from exc
 
     raise ProtocolError(f"unknown worker event type: {ev_type!r}")
 
@@ -402,7 +453,7 @@ def read_worker_event_frame(stream: BinaryIO) -> WorkerEvent | None:
 def open_protocol_streams() -> tuple[BinaryIO, BinaryIO]:
     """Claim FD 0/1 for binary protocol I/O and redirect stdout (FD 1) to stderr.
 
-    This ensures stray prints or C-library warnings (FFmpeg, TensorRT, NVDEC)
+    This ensures stray prints or C-library warnings (FFmpeg, NVDEC, Ultralytics)
     never corrupt the length-delimited binary protocol on stdout.
     """
     sys.stdout.flush()
