@@ -7,3 +7,5 @@
 
 /docker/.env.dev
 /docker/exopticon.toml
+
+/corpus
