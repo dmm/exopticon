@@ -1,80 +1,27 @@
 FROM docker.io/library/node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS node
 
+FROM ghcr.io/astral-sh/uv:0.12.7 AS uv
+
 FROM quay.io/almalinuxorg/10-minimal:10@sha256:37494fde965664316a6ce8579baec3bd9830ce150278ac1d39a94a06fbd35243 AS base
 
-ENV CUDA_VERSION=13.0.1
-ENV CUDA_MAJOR=13
-ENV CUDA_MINOR=0
-ENV CUDA_REPO_URL=https://developer.download.nvidia.com/compute/cuda/repos/rhel10
-ENV NV_CUDA_CUDART_VERSION=13.0.88-1
-
-RUN echo "[cuda]" > /etc/yum.repos.d/cuda.repo
-RUN echo "name=cuda" >> /etc/yum.repos.d/cuda.repo
-RUN echo "baseurl=https://developer.download.nvidia.com/compute/cuda/repos/rhel10/x86_64" >> /etc/yum.repos.d/cuda.repo
-RUN echo "enabled=1" >> /etc/yum.repos.d/cuda.repo
-RUN echo "gpgcheck=1" >> /etc/yum.repos.d/cuda.repo
-RUN echo "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA" >> /etc/yum.repos.d/cuda.repo
-
 LABEL MAINTAINER="David Matthew Mattli <dmm@mattli.us>"
-RUN NVIDIA_GPGKEY_SUM=afbea87d3b979b3788ef34223aeeb323ade481128e2c133723ae99b8a51368bb && \
-    curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/rhel10/x86_64/CDF6BA43.pub | sed '/^Version/d' > /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA && \
-    echo "$NVIDIA_GPGKEY_SUM  /etc/pki/rpm-gpg/RPM-GPG-KEY-NVIDIA" | sha256sum -c --strict -
 
 RUN microdnf upgrade -y \
-    && microdnf install -y cuda-cudart-13-0 cuda-compat-13-0 shadow-utils \
+    && microdnf install -y shadow-utils \
     && microdnf clean all \
     && rm -rf /var/cache/yum/*
-# For libraries in the cuda-compat-* package: https://docs.nvidia.com/cuda/eula/index.html#attachment-a
-# RUN yum upgrade -y && yum install -y \
-#     cuda-cudart-${CUDA_MAJOR}-${CUDA_MINOR}-${NV_CUDA_CUDART_VERSION} \
-#     cuda-compat-${CUDA_MAJOR}-${CUDA_MINOR \
-# {% if ( cuda.version.major | int ) == 11 and ( cuda.version.minor | int ) <= 2 %}
-#     && ln -s cuda-{{ cuda.version.major }}.{{ cuda.version.minor }} /usr/local/cuda \
-# {% endif %}
-#     && yum clean all \
-#     && rm -rf /var/cache/yum/*
 
-# nvidia-docker 1.0
-RUN echo "/usr/local/nvidia/lib" >> /etc/ld.so.conf.d/nvidia.conf && \
-    echo "/usr/local/nvidia/lib64" >> /etc/ld.so.conf.d/nvidia.conf
+# NVIDIA container runtime mounts host driver libraries (libcuda, libnvcuvid) at runtime.
+# CUDA/cuDNN runtime libraries for PyTorch are bundled in the Python wheels.
+RUN echo "/usr/local/nvidia/lib" >> /etc/ld.so.conf.d/nvidia.conf \
+    && echo "/usr/local/nvidia/lib64" >> /etc/ld.so.conf.d/nvidia.conf
 
-ENV PATH=/usr/local/nvidia/bin:/usr/local/cuda/bin:${PATH}
+ENV PATH=/usr/local/nvidia/bin:${PATH}
 ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64
-
-# nvidia-container-runtime
 ENV NVIDIA_VISIBLE_DEVICES=all
-ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility,video
 
-FROM base AS cuda-runtime
-
-RUN microdnf install -y \
-    cuda-libraries-13-0 \
-    cuda-nvtx-13-0 \
-    libnpp-13-0 \
-    libcublas-13-0 \
-    libnccl \
-    cudnn \
-    && microdnf clean all \
-    && rm -rf /var/cache/yum/*
-
-
-FROM cuda-runtime AS cuda-devel
-
-RUN microdnf install -y \
-    cuda-command-line-tools-13-0 \
-    cuda-libraries-devel-13-0 \
-    cuda-minimal-build-13-0 \
-    cuda-cudart-devel-13-0 \
-    cuda-nvml-devel-13-0 \
-    libcublas-devel-13-0 \
-    libnpp-devel-13-0 \
-    libnccl-devel \
-    libcudnn9-devel-cuda-13 \
-    libcudnn9-headers-cuda-13 \
-    && microdnf clean all \
-    && rm -rf /var/cache/yum/*
-
-FROM cuda-devel AS exopticon-build
+FROM base AS exopticon-build
 
 WORKDIR /exopticon
 
@@ -86,21 +33,13 @@ RUN microdnf install -y epel-release \
     git \
     tar \
     gzip \
+    pkgconf \
+    python3 \
     gstreamer1 \
     gstreamer1-devel \
     gstreamer1-plugins-bad-free-devel \
     gstreamer1-plugins-base-devel \
     gstreamer1-plugins-good \
-    gstreamer1-plugins-ugly-free \
-    sqlite-devel \
-    # for Rust openssl crate:
-    pkgconf \
-    perl-FindBin \
-    perl-IPC-Cmd \
-    openssl-devel \
-    perl-File-Compare \
-    perl-File-Copy \
-    perl-Time-Piece \
     && microdnf clean all \
     && rm -rf /var/cache/yum/*
 
@@ -112,12 +51,14 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && node --version \
     && npm --version
 
-RUN mkdir /cargo && mkdir /rust
-RUN chown 1000:1000 /cargo /rust
+COPY --from=uv /uv /usr/local/bin/uv
+
+RUN mkdir /cargo /rust \
+    && chown 1000:1000 /cargo /rust
 
 # configure run user
-RUN groupadd -r -g 1000 exopticon && useradd --no-log-init -m -g exopticon --uid 1000 exopticon
-RUN chown exopticon:exopticon /exopticon
+RUN groupadd -r -g 1000 exopticon && useradd --no-log-init -m -g exopticon --uid 1000 exopticon \
+    && chown exopticon:exopticon /exopticon
 
 USER exopticon:exopticon
 
@@ -130,11 +71,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
   && /cargo/bin/rustup component add clippy
 
 ENV EXOPTICONWORKERS=/target/debug/
-ENV CUDA_HOME=/usr/local/cuda-13.0
-ENV CUDA_PATH=/usr/local/cuda-13.0/bin
-ENV CUDA_TOOLKIT_DIR=/usr/local/cuda-13.0
-ENV CUDACXX=/usr/local/cuda-13.0/bin/nvcc
-ENV PATH=$CUDA_PATH:/exopticon/target/debug:$CARGO_HOME/bin:/home/exopticon/.local/bin/:$PATH
+ENV PATH=/exopticon/target/debug:$CARGO_HOME/bin:/home/exopticon/.local/bin/:$PATH
 
 FROM exopticon-build AS exopticon-development
 
@@ -148,21 +85,40 @@ COPY --chown=exopticon:exopticon . ./
 
 RUN make ci-flow
 
-FROM cuda-runtime AS exopticon-prod
+FROM base AS analysis-build
+
+WORKDIR /exopticon/analysis
+
+RUN microdnf install -y python3 \
+    && microdnf clean all \
+    && rm -rf /var/cache/yum/*
+
+COPY --from=uv /uv /usr/local/bin/uv
+COPY analysis/pyproject.toml analysis/uv.lock ./
+COPY analysis/src ./src
+
+RUN UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
+    uv sync --frozen --no-dev --no-editable --python /usr/bin/python3
+
+ARG YOLO_MODEL_URL=https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo11s.pt
+ARG YOLO_MODEL_SHA256=85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5
+RUN mkdir -p /exopticon/models \
+    && curl -fsSL "$YOLO_MODEL_URL" -o /exopticon/models/yolo11s.pt \
+    && echo "$YOLO_MODEL_SHA256  /exopticon/models/yolo11s.pt" | sha256sum -c --strict -
+
+FROM base AS exopticon-prod
 
 WORKDIR /exopticon
 
 USER root
 
 RUN microdnf install -y \
+    ca-certificates \
+    python3 \
     gstreamer1 \
     gstreamer1-plugins-bad-free \
     gstreamer1-plugins-base \
     gstreamer1-plugins-good \
-    gstreamer1-plugins-ugly-free \
-    sqlite-libs \
-    # for Rust openssl crate:
-    openssl \
     && microdnf clean all \
     && rm -rf /var/cache/yum/*
 
@@ -174,14 +130,20 @@ WORKDIR /exopticon
 RUN groupadd -r -g 1000 exopticon && useradd --no-log-init -m -g exopticon --uid 1000 exopticon
 
 COPY --chown=exopticon:exopticon --from=prod-build /exopticon/target/release/exopticon .
-
 COPY --chown=exopticon:exopticon --from=prod-build /exopticon/target/release/capture_worker .
+COPY --chown=exopticon:exopticon --from=analysis-build /exopticon/analysis/.venv /exopticon/analysis/.venv
+COPY --chown=exopticon:exopticon --from=analysis-build /exopticon/models /exopticon/models
 
 ENV EXOPTICONWORKERS=/exopticon/
-ENV PATH=/exopticon:$PATH
-ENV LD_LIBRARY_PATH=/usr/local/lib
+ENV PATH=/exopticon:/exopticon/analysis/.venv/bin:/usr/local/nvidia/bin:$PATH
+ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 ENV HOME=/home/exopticon
+ENV YOLO_CONFIG_DIR=/tmp/ultralytics
 
 USER exopticon:exopticon
+
+# Verify Python worker imports resolve cleanly against runtime shared libraries.
+RUN python3 -c "import cv2, torch, ultralytics, exopticon_analysis.worker" \
+    && rm -rf /tmp/ultralytics
 
 ENTRYPOINT ["/exopticon/exopticon"]

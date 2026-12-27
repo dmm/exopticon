@@ -5,11 +5,15 @@ description = "GPU-resident video analysis worker and offline replay harness for
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.0",
+    "opencv-python-headless>=4.6",
     "pynvvideocodec>=2.0",
     "pyyaml>=6.0",
     "torch>=2.5",
     "ultralytics>=8.3",
 ]
+
+[tool.uv]
+exclude-dependencies = ["opencv-python"]
 
 [project.scripts]
 exopticon-analysis = "exopticon_analysis.cli:main"

@@ -17,6 +17,7 @@ services:
       EXOPTICON_METRICS_PASSWORD: ${EXOPTICON_METRICS_PASSWORD}
       EXOPTICON_WEBRTC_IPS: ${EXOPTICON_WEBRTC_IPS}
       EXOPTICON_WEBRTC_BUFFER_SIZE: ${EXOPTICON_WEBRTC_BUFFER_SIZE}
+      EXOPTICON_ANALYSIS_CMD: ${EXOPTICON_ANALYSIS_CMD:-}
     restart: always
     ports:
       - 0.0.0.0:3000:3000
@@ -24,4 +25,3 @@ services:
     volumes:
       - ${EXOPTICON_DB_PATH:-./data}:/data:Z
       - $EXOPTICON_VIDEO_PATH:/video
-      - /dev/bus/usb:/dev/bus/usb

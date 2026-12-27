@@ -1,6 +1,17 @@
 target
 exopticon/web/dist/
 exopticon/web/node_modules/
+analysis/.venv/
+analysis/.pytest_cache/
+analysis/outputs/
+analysis/*.pt
+analysis/*.onnx
+analysis/*.engine
+analysis/*.engine.json
+**/__pycache__/
+corpus/
+.agent-shell/
+cudatest.py
 docker/
 Dockerfile
 .gitlab-ci.yml
@@ -8,4 +19,3 @@ CHANGELOG.md
 release_info
 exopticon/core
 core
-Dockerfile
