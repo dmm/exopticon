@@ -52,6 +52,13 @@ pub const RETENTION_ERRORS_TOTAL: &str = "exopticon_retention_errors_total";
 pub const RETENTION_LAST_RUN_TIMESTAMP_SECONDS: &str =
     "exopticon_retention_last_run_timestamp_seconds";
 
+pub const ANALYSIS_RESTARTS_TOTAL: &str = "exopticon_analysis_restarts_total";
+pub const ANALYSIS_PACKETS_DROPPED_TOTAL: &str = "exopticon_analysis_packets_dropped_total";
+pub const ANALYSIS_TRACKS_CONFIRMED_TOTAL: &str = "exopticon_analysis_tracks_confirmed_total";
+pub const ANALYSIS_ACTIVE_TRACKS: &str = "exopticon_analysis_active_tracks";
+pub const ANALYSIS_INFERENCE_LATENCY_P50_MS: &str = "exopticon_analysis_inference_latency_p50_ms";
+pub const ANALYSIS_INFERENCE_LATENCY_P95_MS: &str = "exopticon_analysis_inference_latency_p95_ms";
+
 const HTTP_DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
 ];
@@ -222,6 +229,33 @@ pub fn record_retention_run_at(now: SystemTime) {
     gauge!(RETENTION_LAST_RUN_TIMESTAMP_SECONDS).set(timestamp_secs);
 }
 
+pub fn record_analysis_restart() {
+    counter!(ANALYSIS_RESTARTS_TOTAL).increment(1);
+}
+
+pub fn record_analysis_packet_dropped(camera_name: &str) {
+    counter!(ANALYSIS_PACKETS_DROPPED_TOTAL, "camera_name" => camera_name.to_owned()).increment(1);
+}
+
+pub fn record_analysis_track_confirmed(camera_name: &str, label: &str) {
+    counter!(
+        ANALYSIS_TRACKS_CONFIRMED_TOTAL,
+        "camera_name" => camera_name.to_owned(),
+        "label" => label.to_owned()
+    )
+    .increment(1);
+}
+
+pub fn record_analysis_worker_metrics(
+    active_tracks: u32,
+    latency_p50_ms: f64,
+    latency_p95_ms: f64,
+) {
+    gauge!(ANALYSIS_ACTIVE_TRACKS).set(f64::from(active_tracks));
+    gauge!(ANALYSIS_INFERENCE_LATENCY_P50_MS).set(latency_p50_ms);
+    gauge!(ANALYSIS_INFERENCE_LATENCY_P95_MS).set(latency_p95_ms);
+}
+
 pub fn build_recorder() -> PrometheusRecorder {
     PrometheusBuilder::new()
         .set_buckets_for_metric(
@@ -257,6 +291,36 @@ pub fn describe_custom_metrics() {
         RETENTION_ERRORS_TOTAL,
         Unit::Count,
         "Total number of storage retention and deleted-camera purge errors."
+    );
+    describe_counter!(
+        ANALYSIS_RESTARTS_TOTAL,
+        Unit::Count,
+        "Total number of unplanned analysis worker restarts."
+    );
+    describe_counter!(
+        ANALYSIS_PACKETS_DROPPED_TOTAL,
+        Unit::Count,
+        "Total number of video packets dropped before reaching the analysis worker."
+    );
+    describe_counter!(
+        ANALYSIS_TRACKS_CONFIRMED_TOTAL,
+        Unit::Count,
+        "Total number of confirmed object tracks emitted by the analysis worker."
+    );
+    describe_gauge!(
+        ANALYSIS_ACTIVE_TRACKS,
+        Unit::Count,
+        "Current number of active object tracks reported by the analysis worker."
+    );
+    describe_gauge!(
+        ANALYSIS_INFERENCE_LATENCY_P50_MS,
+        Unit::Milliseconds,
+        "Median end-to-end analysis inference latency in milliseconds."
+    );
+    describe_gauge!(
+        ANALYSIS_INFERENCE_LATENCY_P95_MS,
+        Unit::Milliseconds,
+        "95th-percentile end-to-end analysis inference latency in milliseconds."
     );
     describe_gauge!(
         RETENTION_LAST_RUN_TIMESTAMP_SECONDS,

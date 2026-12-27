@@ -18,10 +18,13 @@
  * along with Exopticon.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(test)]
+use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
@@ -79,6 +82,7 @@ pub enum InboundHeader {
 }
 
 /// Decoded inbound message pairing its structured header with any raw packet bytes.
+#[cfg(test)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InboundMessage {
     pub header: InboundHeader,
@@ -152,6 +156,7 @@ pub fn encode_inbound_frame(header: &InboundHeader, payload: &[u8]) -> io::Resul
 }
 
 /// Decode an inbound body (after stripping the outer 4-byte `total_len` prefix).
+#[cfg(test)]
 pub fn decode_inbound_body(body: &[u8]) -> io::Result<InboundMessage> {
     if body.len() > MAX_FRAME_BYTES {
         return Err(io::Error::new(
@@ -188,6 +193,7 @@ pub fn decode_inbound_body(body: &[u8]) -> io::Result<InboundMessage> {
 }
 
 /// Write a complete length-prefixed inbound frame to a synchronous writer.
+#[cfg(test)]
 pub fn write_inbound_frame<W: Write>(
     writer: &mut W,
     header: &InboundHeader,
@@ -199,6 +205,7 @@ pub fn write_inbound_frame<W: Write>(
 }
 
 /// Read a complete length-prefixed inbound frame from a synchronous reader.
+#[cfg(test)]
 pub fn read_inbound_frame<R: Read>(reader: &mut R) -> io::Result<InboundMessage> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;
@@ -215,6 +222,7 @@ pub fn read_inbound_frame<R: Read>(reader: &mut R) -> io::Result<InboundMessage>
 }
 
 /// Encode a `WorkerEvent` body (UTF-8 JSON, without the outer 4-byte length prefix).
+#[cfg(test)]
 pub fn encode_worker_event_body(event: &WorkerEvent) -> io::Result<Vec<u8>> {
     let body =
         serde_json::to_vec(event).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -231,6 +239,7 @@ pub fn encode_worker_event_body(event: &WorkerEvent) -> io::Result<Vec<u8>> {
 }
 
 /// Encode a complete length-prefixed worker event frame (`[len][utf8 JSON]`).
+#[cfg(test)]
 pub fn encode_worker_event_frame(event: &WorkerEvent) -> io::Result<Vec<u8>> {
     let body = encode_worker_event_body(event)?;
     let len = u32::try_from(body.len())
@@ -256,6 +265,7 @@ pub fn decode_worker_event_body(body: &[u8]) -> io::Result<WorkerEvent> {
 }
 
 /// Read a complete length-prefixed `WorkerEvent` frame from a synchronous reader.
+#[cfg(test)]
 pub fn read_worker_event_frame<R: Read>(reader: &mut R) -> io::Result<WorkerEvent> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf)?;

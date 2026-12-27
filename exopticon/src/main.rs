@@ -67,8 +67,9 @@ mod schema;
 /// Utility functions
 mod utils;
 
-#[allow(dead_code)] // Wired by analysis_actor and analysis_supervisor in subsequent steps.
+mod analysis_actor;
 mod analysis_protocol;
+mod analysis_supervisor;
 mod capture_actor;
 mod capture_supervisor;
 mod file_deletion_actor;
@@ -259,6 +260,28 @@ async fn main() {
     let capture_channel = capture_supervisor.get_command_channel();
     let shutdown_channel = capture_channel.clone();
 
+    let (analysis_shutdown_channel, analysis_supervisor_task) =
+        if let Some(spec) = analysis_actor::AnalysisWorkerSpec::from_env() {
+            info!(
+                "Launching analysis supervisor ({} {:?})...",
+                spec.program, spec.args
+            );
+            let supervisor = analysis_supervisor::AnalysisSupervisor::new(
+                db_service.clone(),
+                video_router.clone(),
+                spec,
+            );
+            let channel = supervisor.get_command_channel();
+            let task = tokio::spawn(supervisor.supervise());
+            (Some(channel), Some(task))
+        } else {
+            info!(
+                "{} not set; analysis supervisor disabled.",
+                analysis_actor::ANALYSIS_CMD_ENV
+            );
+            (None, None)
+        };
+
     let deletion_supervisor = FileDeletionSupervisor::new(db_service.clone(), storage_group_usage);
     let purge_db = db_service.clone();
     let state = AppState {
@@ -331,6 +354,7 @@ async fn main() {
     }
 
     let signal_shutdown_channel = shutdown_channel.clone();
+    let signal_analysis_shutdown = analysis_shutdown_channel.clone();
     let server_result = axum::serve(listener, app.into_make_service())
         .with_graceful_shutdown(async move {
             tokio::select! {
@@ -340,20 +364,43 @@ async fn main() {
             if let Err(error) = signal_shutdown_channel.send(Command::Shutdown).await {
                 error!("Failed to request capture shutdown: {}", error);
             }
+            if let Some(analysis_tx) = signal_analysis_shutdown
+                && let Err(error) = analysis_tx
+                    .send(analysis_supervisor::Command::Shutdown)
+                    .await
+            {
+                error!("Failed to request analysis shutdown: {}", error);
+            }
         })
         .await;
 
-    if server_result.is_err()
-        && let Err(error) = shutdown_channel.send(Command::Shutdown).await
-    {
-        error!(
-            "Failed to request capture shutdown after server error: {}",
-            error
-        );
+    if server_result.is_err() {
+        if let Err(error) = shutdown_channel.send(Command::Shutdown).await {
+            error!(
+                "Failed to request capture shutdown after server error: {}",
+                error
+            );
+        }
+        if let Some(analysis_tx) = analysis_shutdown_channel
+            && let Err(error) = analysis_tx
+                .send(analysis_supervisor::Command::Shutdown)
+                .await
+        {
+            error!(
+                "Failed to request analysis shutdown after server error: {}",
+                error
+            );
+        }
     }
     capture_supervisor_task
         .await
         .expect("capture supervisor task failed")
         .expect("capture supervisor failed");
+    if let Some(analysis_task) = analysis_supervisor_task {
+        analysis_task
+            .await
+            .expect("analysis supervisor task failed")
+            .expect("analysis supervisor failed");
+    }
     server_result.expect("to run server");
 }
