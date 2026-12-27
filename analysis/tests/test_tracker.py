@@ -87,3 +87,44 @@ def test_gap_exceeding_confirmed_max_age_splits_lingering_person_cleanly() -> No
     assert len(tracks) == 2
     assert (tracks[0].start_sec, tracks[0].end_sec) == (1.0, 1.2)
     assert (tracks[1].start_sec, tracks[1].end_sec) == (6.0, 6.2)
+
+
+def test_streaming_lifecycle_events_emit_confirmed_updated_and_closed_in_order() -> None:
+    tracker = ObjectTracker(
+        1920,
+        1080,
+        TrackerConfig(
+            confirm_min_hits=2,
+            confirm_min_peak_confidence=0.5,
+            update_interval_sec=5.0,
+            confirmed_max_age_sec=3.0,
+            observation_interval_sec=0.5,
+            max_observations=3,
+        ),
+    )
+
+    tracker.update(1.0, 1, [_person(100, 100, 200, 300, conf=0.7)])
+    assert tracker.drain_events() == []
+
+    tracker.update(1.2, 2, [_person(102, 100, 202, 300, conf=0.8)])
+    ev_confirm = tracker.drain_events()
+    assert [e.kind for e in ev_confirm] == ["track_confirmed"]
+    assert tracker.active_confirmed_count == 1
+
+    # Before update_interval_sec (5s), no update event yet.
+    tracker.update(3.0, 3, [_person(104, 100, 204, 300, conf=0.85)])
+    assert tracker.drain_events() == []
+
+    # At >= 5s since confirmation, emits track_updated and bounds observations to max_observations.
+    tracker.update(4.0, 4, [_person(106, 100, 206, 300, conf=0.86)])
+    tracker.update(6.5, 5, [_person(108, 100, 208, 300, conf=0.90)])
+    ev_update = tracker.drain_events()
+    assert [e.kind for e in ev_update] == ["track_updated"]
+    assert len(ev_update[0].track.observations) == 3
+
+    # Advancing past confirmed_max_age_sec emits track_closed.
+    tracker.step_no_motion(10.0)
+    ev_close = tracker.drain_events()
+    assert [e.kind for e in ev_close] == ["track_closed"]
+    assert tracker.active_confirmed_count == 0
+

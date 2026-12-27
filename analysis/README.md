@@ -45,10 +45,10 @@ uv run --directory analysis exopticon-analysis bench ../corpus \
   --model yolo11m_960_b16_fp16.engine --streams 20 --duration 15
 ```
 
-Run EXOPTICON with the supervised skeleton analysis worker:
+Run EXOPTICON with the supervised GPU TensorRT analysis worker (or `--skeleton` without GPU):
 
 ```bash
-EXOPTICON_ANALYSIS_CMD="uv run --directory analysis exopticon-analysis worker --skeleton" cargo run -p exopticon
+EXOPTICON_ANALYSIS_CMD="uv run --directory analysis exopticon-analysis worker --model yolo11s_960_b16_fp16.engine" cargo run -p exopticon
 ```
 
 Run unit tests:

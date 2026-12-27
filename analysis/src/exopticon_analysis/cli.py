@@ -369,6 +369,8 @@ def _cmd_worker(args: argparse.Namespace) -> int:
     worker_args: list[str] = []
     if args.skeleton:
         worker_args.append("--skeleton")
+    if args.fp32:
+        worker_args.append("--fp32")
     worker_args.extend(
         [
             "--synthetic-track-packets",
@@ -377,6 +379,26 @@ def _cmd_worker(args: argparse.Namespace) -> int:
             str(args.metrics_interval_packets),
             "--label",
             args.label,
+            "--model",
+            args.model,
+            "--imgsz",
+            str(args.imgsz),
+            "--target-fps",
+            str(args.target_fps),
+            "--max-batch-size",
+            str(args.max_batch_size),
+            "--batch-wait-ms",
+            str(args.batch_wait_ms),
+            "--conf",
+            str(args.conf),
+            "--confirm-hits",
+            str(args.confirm_hits),
+            "--confirm-peak-conf",
+            str(args.confirm_peak_conf),
+            "--metrics-interval-sec",
+            str(args.metrics_interval_sec),
+            "--gpu-id",
+            str(args.gpu_id),
         ]
     )
     return run_worker_cli(worker_args)
@@ -516,8 +538,23 @@ def build_parser() -> argparse.ArgumentParser:
     worker_p.add_argument(
         "--label",
         default="person",
-        help="Object label used for synthetic tracks in skeleton mode (default: person).",
+        help="Primary object label (default: person).",
     )
+    worker_p.add_argument(
+        "--model",
+        default="yolo11s.pt",
+        help="Detector model (.engine TensorRT or .pt PyTorch; default: yolo11s.pt).",
+    )
+    worker_p.add_argument("--imgsz", type=int, default=960, help="Detector long-edge size (default: 960).")
+    worker_p.add_argument("--target-fps", type=float, default=5.0, help="Target analysis FPS per camera (default: 5.0).")
+    worker_p.add_argument("--max-batch-size", type=int, default=16, help="Maximum GPU batch size (default: 16).")
+    worker_p.add_argument("--batch-wait-ms", type=float, default=2.0, help="Batch coalescing window in ms (default: 2.0).")
+    worker_p.add_argument("--conf", type=float, default=0.35, help="Detector confidence threshold (default: 0.35).")
+    worker_p.add_argument("--confirm-hits", type=int, default=3, help="Min detections to confirm a track (default: 3).")
+    worker_p.add_argument("--confirm-peak-conf", type=float, default=0.45, help="Min peak confidence to confirm a track (default: 0.45).")
+    worker_p.add_argument("--metrics-interval-sec", type=float, default=5.0, help="Seconds between metrics events (default: 5.0).")
+    worker_p.add_argument("--fp32", action="store_true", help="Disable FP16 inference and use FP32.")
+    worker_p.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU index (default: 0).")
     worker_p.set_defaults(func=_cmd_worker)
 
     return parser

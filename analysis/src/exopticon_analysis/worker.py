@@ -190,36 +190,72 @@ def build_worker_parser() -> argparse.ArgumentParser:
         "--metrics-interval-packets",
         type=int,
         default=100,
-        help="Emit a metrics event every N packets (default: 100).",
+        help="In skeleton mode, emit a metrics event every N packets (default: 100).",
     )
     parser.add_argument(
         "--label",
         default="person",
-        help="Object label used for synthetic tracks in skeleton mode (default: person).",
+        help="Primary object label (default: person).",
     )
+    parser.add_argument(
+        "--model",
+        default="yolo11s.pt",
+        help="Detector model (.engine TensorRT or .pt PyTorch; default: yolo11s.pt).",
+    )
+    parser.add_argument("--imgsz", type=int, default=960, help="Detector long-edge size (default: 960).")
+    parser.add_argument("--target-fps", type=float, default=5.0, help="Target analysis FPS per camera (default: 5.0).")
+    parser.add_argument("--max-batch-size", type=int, default=16, help="Maximum GPU batch size (default: 16).")
+    parser.add_argument("--batch-wait-ms", type=float, default=2.0, help="Batch coalescing window in ms (default: 2.0).")
+    parser.add_argument("--conf", type=float, default=0.35, help="Detector confidence threshold (default: 0.35).")
+    parser.add_argument("--confirm-hits", type=int, default=3, help="Min detections to confirm a track (default: 3).")
+    parser.add_argument("--confirm-peak-conf", type=float, default=0.45, help="Min peak confidence to confirm a track (default: 0.45).")
+    parser.add_argument("--metrics-interval-sec", type=float, default=5.0, help="Seconds between metrics events (default: 5.0).")
+    parser.add_argument("--fp32", action="store_true", help="Disable FP16 inference and use FP32.")
+    parser.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU index (default: 0).")
     return parser
 
 
 def run_worker_cli(argv: list[str] | None = None) -> int:
     args = build_worker_parser().parse_args(argv)
-    if not args.skeleton:
-        print(
-            "Only --skeleton mode is implemented so far (GPU worker wiring is next).",
-            file=sys.stderr,
-        )
-        return 2
 
-    # Claim FD 0/1 for binary protocol I/O and redirect stdout -> stderr first.
+    # Claim FD 0/1 for binary protocol I/O and redirect stdout -> stderr BEFORE
+    # importing torch/tensorrt/PyNvVideoCodec so native banners never corrupt framing.
     proto_in, proto_out = open_protocol_streams()
     try:
-        worker = SkeletonWorker(
-            SkeletonWorkerConfig(
-                synthetic_track_packets=args.synthetic_track_packets,
-                metrics_interval_packets=args.metrics_interval_packets,
-                label=args.label,
+        if args.skeleton:
+            worker = SkeletonWorker(
+                SkeletonWorkerConfig(
+                    synthetic_track_packets=args.synthetic_track_packets,
+                    metrics_interval_packets=args.metrics_interval_packets,
+                    label=args.label,
+                )
             )
+            return worker.run(proto_in, proto_out)
+
+        from .detector import DetectorConfig
+        from .gpu_worker import GpuAnalysisWorker, GpuWorkerConfig
+        from .tracker import TrackerConfig
+
+        cfg = GpuWorkerConfig(
+            target_fps=args.target_fps,
+            max_batch_size=args.max_batch_size,
+            batch_wait_ms=args.batch_wait_ms,
+            metrics_interval_sec=args.metrics_interval_sec,
+            gpu_id=args.gpu_id,
+            detector=DetectorConfig(
+                model_name=args.model,
+                imgsz=args.imgsz,
+                confidence_threshold=args.conf,
+                half=not args.fp32,
+                device=f"cuda:{args.gpu_id}",
+                labels=(args.label,),
+            ),
+            tracker=TrackerConfig(
+                confirm_min_hits=args.confirm_hits,
+                confirm_min_peak_confidence=args.confirm_peak_conf,
+            ),
         )
-        return worker.run(proto_in, proto_out)
+        return GpuAnalysisWorker(cfg).run(proto_in, proto_out)
     finally:
         proto_in.close()
         proto_out.close()

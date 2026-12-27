@@ -4,8 +4,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Literal
 
 from .models import BBox, BestFrame, Detection, Track, TrackObservation
+
+
+@dataclass(slots=True)
+class TrackLifecycleEvent:
+    """Streaming lifecycle event emitted by ObjectTracker for live workers."""
+
+    kind: Literal["track_confirmed", "track_updated", "track_closed"]
+    track: Track
 
 
 @dataclass(slots=True)
@@ -19,6 +28,8 @@ class TrackerConfig:
     tentative_max_age_sec: float = 1.5
     confirmed_max_age_sec: float = 3.0
     observation_interval_sec: float = 0.5
+    update_interval_sec: float = 5.0
+    max_observations: int = 120
 
 
 @dataclass(slots=True)
@@ -35,6 +46,7 @@ class _ActiveTrack:
     confirmed: bool = False
     confirmed_sec: float | None = None
     last_obs_sec: float = -1e9
+    last_update_emitted_sec: float = -1e9
     observations: list[TrackObservation] = field(default_factory=list)
 
     def to_track(self) -> Track:
@@ -75,6 +87,17 @@ class ObjectTracker:
         self._active: list[_ActiveTrack] = []
         self._finished_confirmed: list[Track] = []
         self._tentative_discarded: int = 0
+        self._pending_events: list[TrackLifecycleEvent] = []
+
+    @property
+    def active_confirmed_count(self) -> int:
+        return sum(1 for t in self._active if t.confirmed)
+
+    def drain_events(self) -> list[TrackLifecycleEvent]:
+        """Return and clear pending lifecycle events (for live streaming workers)."""
+        events = self._pending_events
+        self._pending_events = []
+        return events
 
     def _pair_score(self, track: _ActiveTrack, det: Detection) -> float | None:
         """Return association score (higher is better) or None if incompatible."""
@@ -104,7 +127,11 @@ class ObjectTracker:
             )
             if age > max_age:
                 if track.confirmed:
-                    self._finished_confirmed.append(track.to_track())
+                    closed = track.to_track()
+                    self._finished_confirmed.append(closed)
+                    self._pending_events.append(
+                        TrackLifecycleEvent(kind="track_closed", track=closed)
+                    )
                 else:
                     self._tentative_discarded += 1
             else:
@@ -178,6 +205,11 @@ class ObjectTracker:
                         bbox=det.bbox,
                     )
                 )
+                if (
+                    self.config.max_observations > 0
+                    and len(track.observations) > self.config.max_observations
+                ):
+                    track.observations = track.observations[-self.config.max_observations :]
                 track.last_obs_sec = timestamp_sec
 
             if (
@@ -187,6 +219,20 @@ class ObjectTracker:
             ):
                 track.confirmed = True
                 track.confirmed_sec = timestamp_sec
+                track.last_update_emitted_sec = timestamp_sec
+                self._pending_events.append(
+                    TrackLifecycleEvent(kind="track_confirmed", track=track.to_track())
+                )
+            elif (
+                track.confirmed
+                and self.config.update_interval_sec > 0.0
+                and (timestamp_sec - track.last_update_emitted_sec)
+                >= self.config.update_interval_sec
+            ):
+                track.last_update_emitted_sec = timestamp_sec
+                self._pending_events.append(
+                    TrackLifecycleEvent(kind="track_updated", track=track.to_track())
+                )
 
         # Create tentative tracks for unmatched detections.
         for d_idx, det in enumerate(detections):
@@ -210,23 +256,27 @@ class ObjectTracker:
                 self.config.confirm_min_hits <= 1
                 and det.confidence >= self.config.confirm_min_peak_confidence
             )
-            self._active.append(
-                _ActiveTrack(
-                    track_id=track_id,
-                    label=det.label,
-                    start_sec=timestamp_sec,
-                    last_seen_sec=timestamp_sec,
-                    last_bbox=det.bbox,
-                    hits=1,
-                    confidence_sum=det.confidence,
-                    max_confidence=det.confidence,
-                    best_frame=best_frame,
-                    confirmed=confirmed,
-                    confirmed_sec=timestamp_sec if confirmed else None,
-                    last_obs_sec=timestamp_sec,
-                    observations=[obs],
-                )
+            new_track = _ActiveTrack(
+                track_id=track_id,
+                label=det.label,
+                start_sec=timestamp_sec,
+                last_seen_sec=timestamp_sec,
+                last_bbox=det.bbox,
+                hits=1,
+                confidence_sum=det.confidence,
+                max_confidence=det.confidence,
+                best_frame=best_frame,
+                confirmed=confirmed,
+                confirmed_sec=timestamp_sec if confirmed else None,
+                last_obs_sec=timestamp_sec,
+                last_update_emitted_sec=timestamp_sec if confirmed else -1e9,
+                observations=[obs],
             )
+            self._active.append(new_track)
+            if confirmed:
+                self._pending_events.append(
+                    TrackLifecycleEvent(kind="track_confirmed", track=new_track.to_track())
+                )
             best_frame_updates.append((track_id, det.bbox))
 
         return best_frame_updates
@@ -239,7 +289,11 @@ class ObjectTracker:
         """Flush all active tracks and return `(confirmed_tracks, tentative_discarded)`."""
         for track in self._active:
             if track.confirmed:
-                self._finished_confirmed.append(track.to_track())
+                closed = track.to_track()
+                self._finished_confirmed.append(closed)
+                self._pending_events.append(
+                    TrackLifecycleEvent(kind="track_closed", track=closed)
+                )
             else:
                 self._tentative_discarded += 1
         self._active.clear()
