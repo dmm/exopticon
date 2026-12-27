@@ -8,8 +8,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .benchmark import BenchmarkConfig, BenchmarkResult, MultiStreamBenchmark
-from .detector import DetectorConfig
 from .evaluator import (
     ClipEvaluation,
     evaluate_clip,
@@ -17,10 +15,6 @@ from .evaluator import (
     summarize_evaluations,
 )
 from .models import BBox, BestFrame, ClipResult, StageTimings, Track, TrackObservation
-from .motion import MotionConfig
-from .pipeline import AnalysisPipeline, PipelineConfig
-from .tracker import TrackerConfig
-from .trt import export_tensorrt_engine
 
 
 def _discover_clips(inputs: list[Path]) -> list[Path]:
@@ -161,6 +155,11 @@ def _clip_result_from_dict(data: dict[str, Any]) -> ClipResult:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
+    from .detector import DetectorConfig
+    from .motion import MotionConfig
+    from .pipeline import AnalysisPipeline, PipelineConfig
+    from .tracker import TrackerConfig
+
     clips = _discover_clips([Path(p) for p in args.inputs])
     if not clips:
         print("No .mp4 clips found.", file=sys.stderr)
@@ -235,7 +234,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _print_benchmark_summary(res: BenchmarkResult) -> None:
+def _print_benchmark_summary(res: Any) -> None:
     cfg = res.config
     mode = "realtime-paced" if cfg["realtime"] else "max-throughput (unpaced)"
     print(f"MULTI-STREAM BENCHMARK ({cfg['num_streams']} streams, {mode}, {res.elapsed_sec:.2f}s)")
@@ -284,6 +283,10 @@ def _print_benchmark_summary(res: BenchmarkResult) -> None:
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
+    from .benchmark import BenchmarkConfig, MultiStreamBenchmark
+    from .detector import DetectorConfig
+    from .tracker import TrackerConfig
+
     clips = _discover_clips([Path(p) for p in args.inputs])
     if not clips:
         print("No .mp4 clips found.", file=sys.stderr)
@@ -326,6 +329,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
 def _cmd_export_trt(args: argparse.Namespace) -> int:
     import time
+    from .trt import export_tensorrt_engine
 
     model_path = Path(args.model)
     if args.output:
@@ -357,6 +361,25 @@ def _cmd_export_trt(args: argparse.Namespace) -> int:
         f"opt_batch={meta.opt_batch} half={meta.half}"
     )
     return 0
+
+
+def _cmd_worker(args: argparse.Namespace) -> int:
+    from .worker import run_worker_cli
+
+    worker_args: list[str] = []
+    if args.skeleton:
+        worker_args.append("--skeleton")
+    worker_args.extend(
+        [
+            "--synthetic-track-packets",
+            str(args.synthetic_track_packets),
+            "--metrics-interval-packets",
+            str(args.metrics_interval_packets),
+            "--label",
+            args.label,
+        ]
+    )
+    return run_worker_cli(worker_args)
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
@@ -468,6 +491,34 @@ def build_parser() -> argparse.ArgumentParser:
     trt_p.add_argument("--fp32", action="store_true", help="Build FP32 engine instead of FP16.")
     trt_p.add_argument("--gpu-id", type=int, default=0, help="CUDA GPU index (default: 0).")
     trt_p.set_defaults(func=_cmd_export_trt)
+
+    worker_p = sub.add_parser(
+        "worker",
+        help="Run the supervised EXOPTICON stdin/stdout analysis worker.",
+    )
+    worker_p.add_argument(
+        "--skeleton",
+        action="store_true",
+        help="Run zero-GPU skeleton mode for EXOPTICON integration testing.",
+    )
+    worker_p.add_argument(
+        "--synthetic-track-packets",
+        type=int,
+        default=0,
+        help="In skeleton mode, emit a synthetic track after N packets per camera (0 disables).",
+    )
+    worker_p.add_argument(
+        "--metrics-interval-packets",
+        type=int,
+        default=100,
+        help="Emit a metrics event every N packets (default: 100).",
+    )
+    worker_p.add_argument(
+        "--label",
+        default="person",
+        help="Object label used for synthetic tracks in skeleton mode (default: person).",
+    )
+    worker_p.set_defaults(func=_cmd_worker)
 
     return parser
 

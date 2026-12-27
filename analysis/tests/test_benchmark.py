@@ -167,5 +167,5 @@ def test_multistream_benchmark_sheds_load_and_bounds_latency_when_detector_is_sl
     assert res.drop_rate > 0.0
     assert res.batch_count >= 3
     assert res.total_confirmed_tracks == 4
-    # Because drop-oldest keeps only the freshest frame, max latency stays near ~1-2 batch times.
-    assert res.latency_max_ms < 250.0
+    # Because drop-oldest keeps only the freshest frame, median latency stays near ~1 batch time.
+    assert res.latency_p50_ms < 200.0

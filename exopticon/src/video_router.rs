@@ -54,6 +54,11 @@ impl VideoRouter {
         *self.video_tap.write().await = None;
     }
 
+    #[cfg(test)]
+    pub async fn has_video_tap(&self) -> bool {
+        self.video_tap.read().await.is_some()
+    }
+
     pub async fn register_keyframe_requests(
         &self,
         camera_name: String,
