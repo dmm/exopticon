@@ -12,4 +12,4 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
-      EXOPTICON_ANALYSIS_CMD: "${EXOPTICON_ANALYSIS_CMD:-exopticon-analysis worker --model /exopticon/models/yolo11s.pt}"
+      EXOPTICON_ANALYSIS_CMD: "${EXOPTICON_ANALYSIS_CMD:-exopticon-analysis worker --model /opt/exopticon/models/yolo11s.pt}"

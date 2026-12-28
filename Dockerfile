@@ -73,18 +73,6 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
 ENV EXOPTICONWORKERS=/target/debug/
 ENV PATH=/exopticon/target/debug:$CARGO_HOME/bin:/home/exopticon/.local/bin/:$PATH
 
-FROM exopticon-build AS exopticon-development
-
-ENTRYPOINT ["sleep", "infinity"]
-
-FROM exopticon-build AS prod-build
-
-USER exopticon:exopticon
-
-COPY --chown=exopticon:exopticon . ./
-
-RUN make ci-flow
-
 FROM base AS analysis-build
 
 WORKDIR /exopticon/analysis
@@ -97,14 +85,34 @@ COPY --from=uv /uv /usr/local/bin/uv
 COPY analysis/pyproject.toml analysis/uv.lock ./
 COPY analysis/src ./src
 
+ENV UV_PROJECT_ENVIRONMENT=/opt/analysis-venv
 RUN UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never \
     uv sync --frozen --no-dev --no-editable --python /usr/bin/python3
 
 ARG YOLO_MODEL_URL=https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo11s.pt
 ARG YOLO_MODEL_SHA256=85a76fe86dd8afe384648546b56a7a78580c7cb7b404fc595f97969322d502d5
-RUN mkdir -p /exopticon/models \
-    && curl -fsSL "$YOLO_MODEL_URL" -o /exopticon/models/yolo11s.pt \
-    && echo "$YOLO_MODEL_SHA256  /exopticon/models/yolo11s.pt" | sha256sum -c --strict -
+RUN mkdir -p /opt/exopticon/models \
+    && curl -fsSL "$YOLO_MODEL_URL" -o /opt/exopticon/models/yolo11s.pt \
+    && echo "$YOLO_MODEL_SHA256  /opt/exopticon/models/yolo11s.pt" | sha256sum -c --strict -
+
+FROM exopticon-build AS exopticon-development
+
+COPY --chown=exopticon:exopticon --from=analysis-build /opt/analysis-venv /opt/analysis-venv
+COPY --chown=exopticon:exopticon --from=analysis-build /opt/exopticon/models /opt/exopticon/models
+
+ENV UV_PROJECT_ENVIRONMENT=/opt/analysis-venv
+ENV YOLO_CONFIG_DIR=/tmp/ultralytics
+ENV PATH=/opt/analysis-venv/bin:$PATH
+
+ENTRYPOINT ["sleep", "infinity"]
+
+FROM exopticon-build AS prod-build
+
+USER exopticon:exopticon
+
+COPY --chown=exopticon:exopticon . ./
+
+RUN make ci-flow
 
 FROM base AS exopticon-prod
 
@@ -131,11 +139,11 @@ RUN groupadd -r -g 1000 exopticon && useradd --no-log-init -m -g exopticon --uid
 
 COPY --chown=exopticon:exopticon --from=prod-build /exopticon/target/release/exopticon .
 COPY --chown=exopticon:exopticon --from=prod-build /exopticon/target/release/capture_worker .
-COPY --chown=exopticon:exopticon --from=analysis-build /exopticon/analysis/.venv /exopticon/analysis/.venv
-COPY --chown=exopticon:exopticon --from=analysis-build /exopticon/models /exopticon/models
+COPY --chown=exopticon:exopticon --from=analysis-build /opt/analysis-venv /opt/analysis-venv
+COPY --chown=exopticon:exopticon --from=analysis-build /opt/exopticon/models /opt/exopticon/models
 
 ENV EXOPTICONWORKERS=/exopticon/
-ENV PATH=/exopticon:/exopticon/analysis/.venv/bin:/usr/local/nvidia/bin:$PATH
+ENV PATH=/exopticon:/opt/analysis-venv/bin:/usr/local/nvidia/bin:$PATH
 ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64
 ENV HOME=/home/exopticon
 ENV YOLO_CONFIG_DIR=/tmp/ultralytics
