@@ -88,10 +88,12 @@ def test_gpu_analysis_worker_decodes_subsamples_tracks_and_closes_on_removal_and
         return dec
 
     base_us = 1_766_500_000_000_000
-    r_fd, w_fd = os.pipe()
-    in_stream = os.fdopen(r_fd, "rb", buffering=0)
-    writer = os.fdopen(w_fd, "wb", buffering=0)
-    outbound = io.BytesIO()
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    in_stream = os.fdopen(in_r, "rb", buffering=0)
+    writer = os.fdopen(in_w, "wb", buffering=0)
+    out_reader = os.fdopen(out_r, "rb", buffering=0)
+    out_stream = os.fdopen(out_w, "wb", buffering=0)
 
     cfg = GpuWorkerConfig(
         target_fps=5.0,
@@ -109,8 +111,24 @@ def test_gpu_analysis_worker_decodes_subsamples_tracks_and_closes_on_removal_and
         cfg, detector=_IntensityStubDetector(), decoder_factory=make_decoder
     )
 
+    events: list[object] = []
+    ready_seen = threading.Event()
+
+    def collect_events() -> None:
+        try:
+            while True:
+                ev = read_worker_event_frame(out_reader)
+                if ev is None:
+                    break
+                events.append(ev)
+                if isinstance(ev, ReadyEvent):
+                    ready_seen.set()
+        finally:
+            out_reader.close()
+
     def feed_packets() -> None:
         try:
+            assert ready_seen.wait(timeout=10.0)
             for i in range(3):
                 writer.write(
                     encode_inbound_frame(
@@ -150,19 +168,22 @@ def test_gpu_analysis_worker_decodes_subsamples_tracks_and_closes_on_removal_and
         finally:
             writer.close()
 
+    collector = threading.Thread(target=collect_events)
     feeder = threading.Thread(target=feed_packets)
+    collector.start()
     feeder.start()
     try:
-        rc = worker.run(in_stream, outbound)
+        rc = worker.run(in_stream, out_stream)
     finally:
         in_stream.close()
+        out_stream.close()
         feeder.join(timeout=5.0)
+        collector.join(timeout=5.0)
 
     assert rc == 0
     assert len(decoders) == 2
     assert all(d.closed for d in decoders)
 
-    events = _drain_events(outbound)
     assert isinstance(events[0], ReadyEvent)
     assert events[0].model == "stub-yolo"
 
@@ -173,6 +194,15 @@ def test_gpu_analysis_worker_decodes_subsamples_tracks_and_closes_on_removal_and
     assert front_kinds[-1] == "track_closed"
     assert back_kinds == ["track_confirmed", "track_closed"]
 
+    back_confirmed = [
+        e.track
+        for e in track_events
+        if e.track.camera_name == "back" and e.kind == "track_confirmed"
+    ][0]
+    assert back_confirmed.snapshot_jpeg_b64 is not None
+    jpeg_bytes = __import__("base64").b64decode(back_confirmed.snapshot_jpeg_b64)
+    assert jpeg_bytes.startswith(b"\xff\xd8\xff")
+
     back_closed = [
         e.track
         for e in track_events
@@ -180,6 +210,8 @@ def test_gpu_analysis_worker_decodes_subsamples_tracks_and_closes_on_removal_and
     ][0]
     assert back_closed.start_time_us == base_us + 10 * 250_000
     assert back_closed.end_time_us == base_us + 11 * 250_000
+    # Snapshot was already emitted on track_confirmed and did not improve afterward.
+    assert back_closed.snapshot_jpeg_b64 is None
 
     assert isinstance(events[-1], MetricsEvent)
     assert events[-1].decoded_frames == 5

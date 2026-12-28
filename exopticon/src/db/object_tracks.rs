@@ -18,12 +18,13 @@
  * along with Exopticon.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::{DateTime, Utc};
 use diesel::deserialize::FromSql;
 use diesel::serialize::ToSql;
 use diesel::{
     BoolExpressionMethods, Connection, ExpressionMethods, OptionalExtension, QueryDsl, RunQueryDsl,
-    sql_types::Text,
+    sql_types::{BigInt, Text},
 };
 
 use crate::analysis_protocol::{BoundingBox, TrackObservation, TrackPayload};
@@ -65,8 +66,7 @@ impl FromSql<Text, diesel::sqlite::Sqlite> for ObjectTrackState {
     }
 }
 
-#[derive(Identifiable, Queryable, Clone, Debug)]
-#[diesel(table_name = object_tracks)]
+#[derive(Queryable, Clone, Debug)]
 struct ObjectTrackRow {
     id: i64,
     camera_name: String,
@@ -82,6 +82,7 @@ struct ObjectTrackRow {
     best_frame_time_us: i64,
     best_bbox_json: String,
     observations_json: String,
+    has_snapshot: bool,
 }
 
 #[derive(Insertable, Debug)]
@@ -100,6 +101,7 @@ struct NewObjectTrack<'a> {
     best_frame_time_us: i64,
     best_bbox_json: String,
     observations_json: String,
+    snapshot_jpeg: Option<Vec<u8>>,
 }
 
 /// Domain representation of a persisted object track for alerting, timelines,
@@ -121,6 +123,7 @@ pub struct ObjectTrack {
     pub best_frame_time: DateTime<Utc>,
     pub best_bbox: BoundingBox,
     pub observations: Vec<TrackObservation>,
+    pub has_snapshot: bool,
 }
 
 impl TryFrom<ObjectTrackRow> for ObjectTrack {
@@ -153,8 +156,31 @@ impl TryFrom<ObjectTrackRow> for ObjectTrack {
             )?,
             best_bbox,
             observations,
+            has_snapshot: row.has_snapshot,
         })
     }
+}
+
+macro_rules! track_row_columns {
+    () => {
+        (
+            object_tracks::id,
+            object_tracks::camera_name,
+            object_tracks::worker_track_id,
+            object_tracks::label,
+            object_tracks::state,
+            object_tracks::start_time_us,
+            object_tracks::confirmed_time_us,
+            object_tracks::end_time_us,
+            object_tracks::detection_count,
+            object_tracks::max_confidence,
+            object_tracks::mean_confidence,
+            object_tracks::best_frame_time_us,
+            object_tracks::best_bbox_json,
+            object_tracks::observations_json,
+            object_tracks::snapshot_jpeg.is_not_null(),
+        )
+    };
 }
 
 fn serialize_track_json(payload: &TrackPayload) -> Result<(String, String), Error> {
@@ -163,6 +189,19 @@ fn serialize_track_json(payload: &TrackPayload) -> Result<(String, String), Erro
     let observations_json = serde_json::to_string(&payload.observations)
         .map_err(|err| Error::Other(OtherError::Json(err)))?;
     Ok((best_bbox_json, observations_json))
+}
+
+fn decode_snapshot(payload: &TrackPayload) -> Result<Option<Vec<u8>>, Error> {
+    payload
+        .snapshot_jpeg_b64
+        .as_deref()
+        .map(|b64| {
+            BASE64_STANDARD.decode(b64).map_err(|_| Error::Field {
+                field: "snapshot_jpeg_b64",
+                message: "invalid base64 snapshot payload",
+            })
+        })
+        .transpose()
 }
 
 fn i64_worker_track_id(worker_track_id: u64) -> Result<i64, Error> {
@@ -185,6 +224,7 @@ impl Service {
         let worker_track_id = i64_worker_track_id(payload.worker_track_id)?;
         let detection_count = i32_detection_count(payload.detection_count)?;
         let (best_bbox_json, observations_json) = serialize_track_json(payload)?;
+        let snapshot_jpeg = decode_snapshot(payload)?;
 
         db_write!(self, |conn| {
             let camera_exists = cameras::table
@@ -213,6 +253,7 @@ impl Service {
                     best_frame_time_us: payload.best_frame_time_us,
                     best_bbox_json,
                     observations_json,
+                    snapshot_jpeg,
                 })
                 .returning(object_tracks::id)
                 .get_result::<i64>(conn)?;
@@ -224,23 +265,38 @@ impl Service {
     pub fn update_object_track(&self, track_id: i64, payload: &TrackPayload) -> Result<(), Error> {
         let detection_count = i32_detection_count(payload.detection_count)?;
         let (best_bbox_json, observations_json) = serialize_track_json(payload)?;
+        let snapshot_jpeg = decode_snapshot(payload)?;
 
         db_write!(self, |conn| {
-            let updated = diesel::update(
-                object_tracks::table
-                    .find(track_id)
-                    .filter(object_tracks::state.eq(ObjectTrackState::Confirmed)),
-            )
-            .set((
-                object_tracks::end_time_us.eq(payload.end_time_us),
-                object_tracks::detection_count.eq(detection_count),
-                object_tracks::max_confidence.eq(payload.max_confidence),
-                object_tracks::mean_confidence.eq(payload.mean_confidence),
-                object_tracks::best_frame_time_us.eq(payload.best_frame_time_us),
-                object_tracks::best_bbox_json.eq(best_bbox_json),
-                object_tracks::observations_json.eq(observations_json),
-            ))
-            .execute(conn)?;
+            let target = object_tracks::table
+                .find(track_id)
+                .filter(object_tracks::state.eq(ObjectTrackState::Confirmed));
+            let updated = if let Some(jpeg) = snapshot_jpeg {
+                diesel::update(target)
+                    .set((
+                        object_tracks::end_time_us.eq(payload.end_time_us),
+                        object_tracks::detection_count.eq(detection_count),
+                        object_tracks::max_confidence.eq(payload.max_confidence),
+                        object_tracks::mean_confidence.eq(payload.mean_confidence),
+                        object_tracks::best_frame_time_us.eq(payload.best_frame_time_us),
+                        object_tracks::best_bbox_json.eq(best_bbox_json),
+                        object_tracks::observations_json.eq(observations_json),
+                        object_tracks::snapshot_jpeg.eq(Some(jpeg)),
+                    ))
+                    .execute(conn)?
+            } else {
+                diesel::update(target)
+                    .set((
+                        object_tracks::end_time_us.eq(payload.end_time_us),
+                        object_tracks::detection_count.eq(detection_count),
+                        object_tracks::max_confidence.eq(payload.max_confidence),
+                        object_tracks::mean_confidence.eq(payload.mean_confidence),
+                        object_tracks::best_frame_time_us.eq(payload.best_frame_time_us),
+                        object_tracks::best_bbox_json.eq(best_bbox_json),
+                        object_tracks::observations_json.eq(observations_json),
+                    ))
+                    .execute(conn)?
+            };
 
             if updated == 0 {
                 return Err(Error::NotFound);
@@ -253,20 +309,38 @@ impl Service {
     pub fn close_object_track(&self, track_id: i64, payload: &TrackPayload) -> Result<(), Error> {
         let detection_count = i32_detection_count(payload.detection_count)?;
         let (best_bbox_json, observations_json) = serialize_track_json(payload)?;
+        let snapshot_jpeg = decode_snapshot(payload)?;
 
         db_write!(self, |conn| {
-            let updated = diesel::update(object_tracks::table.find(track_id))
-                .set((
-                    object_tracks::state.eq(ObjectTrackState::Closed),
-                    object_tracks::end_time_us.eq(payload.end_time_us),
-                    object_tracks::detection_count.eq(detection_count),
-                    object_tracks::max_confidence.eq(payload.max_confidence),
-                    object_tracks::mean_confidence.eq(payload.mean_confidence),
-                    object_tracks::best_frame_time_us.eq(payload.best_frame_time_us),
-                    object_tracks::best_bbox_json.eq(best_bbox_json),
-                    object_tracks::observations_json.eq(observations_json),
-                ))
-                .execute(conn)?;
+            let target = object_tracks::table.find(track_id);
+            let updated = if let Some(jpeg) = snapshot_jpeg {
+                diesel::update(target)
+                    .set((
+                        object_tracks::state.eq(ObjectTrackState::Closed),
+                        object_tracks::end_time_us.eq(payload.end_time_us),
+                        object_tracks::detection_count.eq(detection_count),
+                        object_tracks::max_confidence.eq(payload.max_confidence),
+                        object_tracks::mean_confidence.eq(payload.mean_confidence),
+                        object_tracks::best_frame_time_us.eq(payload.best_frame_time_us),
+                        object_tracks::best_bbox_json.eq(best_bbox_json),
+                        object_tracks::observations_json.eq(observations_json),
+                        object_tracks::snapshot_jpeg.eq(Some(jpeg)),
+                    ))
+                    .execute(conn)?
+            } else {
+                diesel::update(target)
+                    .set((
+                        object_tracks::state.eq(ObjectTrackState::Closed),
+                        object_tracks::end_time_us.eq(payload.end_time_us),
+                        object_tracks::detection_count.eq(detection_count),
+                        object_tracks::max_confidence.eq(payload.max_confidence),
+                        object_tracks::mean_confidence.eq(payload.mean_confidence),
+                        object_tracks::best_frame_time_us.eq(payload.best_frame_time_us),
+                        object_tracks::best_bbox_json.eq(best_bbox_json),
+                        object_tracks::observations_json.eq(observations_json),
+                    ))
+                    .execute(conn)?
+            };
 
             if updated == 0 {
                 return Err(Error::NotFound);
@@ -287,14 +361,54 @@ impl Service {
         })
     }
 
-    /// Load a single track by ID.
+    /// Delete closed tracks older than each camera's oldest remaining video unit,
+    /// falling back to `fallback_cutoff` for cameras with no video units.
+    pub fn prune_old_object_tracks(&self, fallback_cutoff: DateTime<Utc>) -> Result<usize, Error> {
+        let cutoff_us = datetime_to_micros(fallback_cutoff);
+        db_write!(self, |conn| {
+            let deleted = diesel::sql_query(
+                "DELETE FROM object_tracks \
+                 WHERE state = 'Closed' \
+                   AND end_time_us < COALESCE(\
+                       (SELECT MIN(begin_time_us) FROM video_units \
+                        WHERE video_units.camera_name = object_tracks.camera_name \
+                          AND video_units.state = 'Finalized'), \
+                       ?\
+                   )",
+            )
+            .bind::<BigInt, _>(cutoff_us)
+            .execute(conn)?;
+            Ok(deleted)
+        })
+    }
+
+    /// Load a single track by ID (excluding soft-deleted cameras).
     pub fn fetch_object_track(&self, track_id: i64) -> Result<ObjectTrack, Error> {
         let row = db_read!(self, |conn| {
             Ok(object_tracks::table
-                .find(track_id)
+                .inner_join(cameras::table)
+                .filter(cameras::deletion_state.eq(ACTIVE))
+                .filter(object_tracks::id.eq(track_id))
+                .select(track_row_columns!())
                 .first::<ObjectTrackRow>(conn)?)
         })?;
         row.try_into()
+    }
+
+    /// Load the raw JPEG snapshot bytes and state for a track (excluding soft-deleted cameras).
+    pub fn fetch_object_track_snapshot(
+        &self,
+        track_id: i64,
+    ) -> Result<(ObjectTrackState, Vec<u8>), Error> {
+        let (state, blob) = db_read!(self, |conn| {
+            Ok(object_tracks::table
+                .inner_join(cameras::table)
+                .filter(cameras::deletion_state.eq(ACTIVE))
+                .filter(object_tracks::id.eq(track_id))
+                .select((object_tracks::state, object_tracks::snapshot_jpeg))
+                .first::<(ObjectTrackState, Option<Vec<u8>>)>(conn)?)
+        })?;
+        blob.map(|bytes| (state, bytes)).ok_or(Error::NotFound)
     }
 
     /// Fetch tracks overlapping the half-open window `[begin_time, end_time)`.
@@ -325,7 +439,7 @@ impl Service {
                             .eq(object_tracks::end_time_us)
                             .and(object_tracks::start_time_us.ge(begin_us))),
                 )
-                .select(object_tracks::all_columns)
+                .select(track_row_columns!())
                 .into_boxed();
 
             if let Some(camera) = camera_name {

@@ -341,6 +341,7 @@ impl Service {
                     ptz_enabled: false,
                     ptz_device_url: None,
                     ptz_profile_token: None,
+                    analysis_enabled: false,
                 }
             } else {
                 target
@@ -352,6 +353,7 @@ impl Service {
             set(&mut camera.username, nonempty(spec.username));
             set(&mut camera.password, nonempty(spec.password));
             set(&mut camera.enabled, spec.enabled);
+            set(&mut camera.analysis_enabled, spec.analysis_enabled);
 
             let source_changed = spec.stream_source.is_some();
             if let Some(source) = spec.stream_source {

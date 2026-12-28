@@ -34,6 +34,7 @@ pub mod basic_auth_middleware;
 pub mod camera_groups;
 pub mod cameras;
 pub mod configuration;
+pub mod object_tracks;
 pub mod recordings;
 pub mod static_files;
 pub mod storage_groups;

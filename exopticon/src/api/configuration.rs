@@ -41,6 +41,7 @@ pub struct CameraInput {
     #[serde(default, deserialize_with = "nullable_ptz")]
     pub ptz: PtzUpdate,
     pub enabled: Option<bool>,
+    pub analysis_enabled: Option<bool>,
 }
 
 #[derive(Default)]
@@ -85,6 +86,9 @@ async fn run_camera_change(
         change(state.db_service)?;
         // A full queue means the supervisor has already queued wakeup.
         let _ = state.capture_channel.try_send(Command::RestartAll);
+        if let Some(analysis_tx) = state.analysis_channel {
+            let _ = analysis_tx.try_send(crate::analysis_supervisor::Command::ReloadCameras);
+        }
         Ok::<_, crate::db::Error>(())
     })
     .await??;

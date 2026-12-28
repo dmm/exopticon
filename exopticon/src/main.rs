@@ -81,7 +81,8 @@ mod video_router;
 mod webrtc_client;
 
 use crate::api::{
-    auth, camera_groups, cameras, recordings, static_files, storage_groups, video_units,
+    auth, camera_groups, cameras, object_tracks, recordings, static_files, storage_groups,
+    video_units,
 };
 use crate::file_deletion_supervisor::FileDeletionSupervisor;
 
@@ -121,6 +122,7 @@ pub struct AppState {
     pub udp_channel: broadcast::Sender<(usize, SocketAddr, Vec<u8>)>,
     pub db_service: crate::db::Service,
     pub capture_channel: mpsc::Sender<Command>,
+    pub analysis_channel: Option<mpsc::Sender<analysis_supervisor::Command>>,
     pub video_router: Arc<VideoRouter>,
     pub camera_status_registry: CameraStatusRegistry,
 }
@@ -290,6 +292,7 @@ async fn main() {
         udp_channel,
         db_service,
         capture_channel,
+        analysis_channel: analysis_shutdown_channel.clone(),
         video_router,
         camera_status_registry,
     };
@@ -331,6 +334,7 @@ async fn main() {
         .nest("/v1/storage_groups", storage_groups::router())
         .nest("/v1/camera_groups", camera_groups::router())
         .nest("/v1/cameras", cameras::router())
+        .nest("/v1/tracks", object_tracks::router())
         .nest("/v1/recordings", recordings::router())
         .nest("/v1/video_units", video_units::router())
         .nest("/v1/webrtc", crate::api::webrtc::router())

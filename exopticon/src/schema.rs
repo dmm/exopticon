@@ -33,6 +33,7 @@ diesel::table! {
         ptz_enabled -> Bool,
         ptz_device_url -> Nullable<Text>,
         ptz_profile_token -> Nullable<Text>,
+        analysis_enabled -> Bool,
     }
 }
 
@@ -52,6 +53,7 @@ diesel::table! {
         best_frame_time_us -> BigInt,
         best_bbox_json -> Text,
         observations_json -> Text,
+        snapshot_jpeg -> Nullable<Binary>,
     }
 }
 

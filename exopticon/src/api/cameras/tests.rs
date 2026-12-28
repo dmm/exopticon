@@ -82,6 +82,7 @@ impl TestCamera {
                 ptz_enabled: true,
                 ptz_device_url: Some(device_url("127.0.0.1", port)),
                 ptz_profile_token: Some("profile<&token".to_string()),
+                analysis_enabled: false,
             },
             requests,
             server,

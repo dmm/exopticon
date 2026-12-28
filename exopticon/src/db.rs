@@ -51,7 +51,6 @@ pub mod auth;
 pub mod camera_groups;
 pub mod cameras;
 pub mod configuration;
-#[allow(dead_code)] // Wired by analysis_actor in the next integration step.
 pub mod object_tracks;
 pub mod storage_groups;
 pub mod video_units;
@@ -1626,6 +1625,7 @@ pub mod tests {
                     y2: 515.0,
                 },
             }],
+            snapshot_jpeg_b64: None,
         }
     }
 
@@ -1840,5 +1840,156 @@ pub mod tests {
             .fetch_object_track(track_id)
             .expect_err("cascaded track should be removed");
         assert!(matches!(err, super::Error::NotFound));
+    }
+
+    #[test]
+    fn object_track_snapshot_persists_and_preserves_when_omitted_on_update() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+
+        let (_dir, service) = configured_service();
+        let initial_bytes = vec![0xff, 0xd8, 0xff, 0x01, 0x02];
+        let mut initial = track_payload("front", 1, "person", at(10), at(11), at(12));
+        initial.snapshot_jpeg_b64 = Some(STANDARD.encode(&initial_bytes));
+
+        let track_id = service
+            .insert_confirmed_track(&initial)
+            .expect("track with snapshot inserted");
+        assert!(service.fetch_object_track(track_id).unwrap().has_snapshot);
+        assert_eq!(
+            service.fetch_object_track_snapshot(track_id).unwrap().1,
+            initial_bytes
+        );
+
+        // Update without a new snapshot preserves the existing JPEG bytes.
+        let update_no_snap = track_payload("front", 1, "person", at(10), at(11), at(15));
+        service
+            .update_object_track(track_id, &update_no_snap)
+            .expect("track updated without snapshot");
+        assert_eq!(
+            service.fetch_object_track_snapshot(track_id).unwrap().1,
+            initial_bytes
+        );
+
+        // Close with a newer snapshot replaces the stored JPEG bytes.
+        let better_bytes = vec![0xff, 0xd8, 0xff, 0x09, 0x0a];
+        let mut closing = track_payload("front", 1, "person", at(10), at(11), at(20));
+        closing.snapshot_jpeg_b64 = Some(STANDARD.encode(&better_bytes));
+        service
+            .close_object_track(track_id, &closing)
+            .expect("track closed with better snapshot");
+        let (state, stored) = service.fetch_object_track_snapshot(track_id).unwrap();
+        assert_eq!(state, super::object_tracks::ObjectTrackState::Closed);
+        assert_eq!(stored, better_bytes);
+    }
+
+    #[test]
+    fn prune_old_object_tracks_follows_oldest_recording_and_fallback_cutoff() {
+        use crate::schema::video_units;
+
+        let (_dir, service) = configured_service();
+        // Record a video unit on "front" starting at t=100s.
+        diesel::insert_into(video_units::table)
+            .values((
+                video_units::camera_name.eq("front"),
+                video_units::begin_time_us.eq(at(100).timestamp_micros()),
+                video_units::end_time_us.eq(at(200).timestamp_micros()),
+                video_units::state.eq("Finalized"),
+            ))
+            .execute(&mut service.pool.get().unwrap())
+            .expect("video unit inserted");
+
+        // Closed track ending before oldest recording (t=90 < 100) -> pruned.
+        let old_front = service
+            .insert_confirmed_track(&track_payload("front", 1, "person", at(50), at(51), at(90)))
+            .unwrap();
+        service
+            .close_object_track(
+                old_front,
+                &track_payload("front", 1, "person", at(50), at(51), at(90)),
+            )
+            .unwrap();
+
+        // Closed track overlapping oldest recording (t=105 >= 100) -> kept.
+        let kept_front = service
+            .insert_confirmed_track(&track_payload(
+                "front",
+                2,
+                "person",
+                at(95),
+                at(96),
+                at(105),
+            ))
+            .unwrap();
+        service
+            .close_object_track(
+                kept_front,
+                &track_payload("front", 2, "person", at(95), at(96), at(105)),
+            )
+            .unwrap();
+
+        // Still-open (Confirmed) old track -> never pruned while active.
+        let active_old = service
+            .insert_confirmed_track(&track_payload("front", 3, "person", at(10), at(11), at(20)))
+            .unwrap();
+
+        // Camera "back" has no video units -> falls back to fallback_cutoff (t=50).
+        let old_back = service
+            .insert_confirmed_track(&track_payload("back", 4, "person", at(10), at(11), at(40)))
+            .unwrap();
+        service
+            .close_object_track(
+                old_back,
+                &track_payload("back", 4, "person", at(10), at(11), at(40)),
+            )
+            .unwrap();
+        let kept_back = service
+            .insert_confirmed_track(&track_payload("back", 5, "person", at(55), at(56), at(60)))
+            .unwrap();
+        service
+            .close_object_track(
+                kept_back,
+                &track_payload("back", 5, "person", at(55), at(56), at(60)),
+            )
+            .unwrap();
+
+        let pruned = service
+            .prune_old_object_tracks(at(50))
+            .expect("prune tracks");
+        assert_eq!(pruned, 2);
+
+        assert!(service.fetch_object_track(old_front).is_err());
+        assert!(service.fetch_object_track(old_back).is_err());
+        assert!(service.fetch_object_track(kept_front).is_ok());
+        assert!(service.fetch_object_track(active_old).is_ok());
+        assert!(service.fetch_object_track(kept_back).is_ok());
+    }
+
+    #[test]
+    fn fetch_analysis_enabled_cameras_requires_enabled_and_analysis_enabled() {
+        use crate::schema::cameras;
+
+        let (_dir, service) = configured_service();
+        // Default: analysis_enabled is false for all cameras.
+        assert!(service.fetch_analysis_enabled_cameras().unwrap().is_empty());
+
+        let mut conn = service.pool.get().unwrap();
+        // Enable analysis on "front" (capture enabled) and "back" (capture disabled).
+        diesel::update(cameras::table.find("front"))
+            .set(cameras::analysis_enabled.eq(true))
+            .execute(&mut conn)
+            .unwrap();
+        diesel::update(cameras::table.find("back"))
+            .set((
+                cameras::enabled.eq(false),
+                cameras::analysis_enabled.eq(true),
+            ))
+            .execute(&mut conn)
+            .unwrap();
+
+        let enabled = service.fetch_analysis_enabled_cameras().unwrap();
+        assert_eq!(
+            enabled,
+            std::collections::HashSet::from(["front".to_string()])
+        );
     }
 }

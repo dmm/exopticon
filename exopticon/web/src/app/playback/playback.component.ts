@@ -8,8 +8,8 @@ import {
   OnInit,
   ViewChild,
 } from "@angular/core";
-import { ActivatedRoute } from "@angular/router";
-import { Subscription } from "rxjs";
+import { ActivatedRoute, convertToParamMap } from "@angular/router";
+import { combineLatest, of, Subscription } from "rxjs";
 import { RecordingService } from "../recording.service";
 import {
   ClipExportCancelledError,
@@ -151,12 +151,32 @@ export class PlaybackComponent implements OnInit, OnDestroy {
   }
 
   ngOnInit(): void {
-    this.routeSubscription = this.route.paramMap.subscribe((params) => {
-      this.endDrag();
-      this.endExportHandleDrag();
-      this.resetExportMode();
-      this.cameraName = params.get("camera_name") ?? "";
-      this.controller.setCamera(this.cameraName);
+    const queryParams$ = this.route.queryParamMap ?? of(convertToParamMap({}));
+    this.routeSubscription = combineLatest([
+      this.route.paramMap,
+      queryParams$,
+    ]).subscribe(([params, queryParams]) => {
+      const nextCamera = params.get("camera_name") ?? "";
+      const timeParam = queryParams.get("time");
+      const cameraChanged = nextCamera !== this.cameraName;
+      if (cameraChanged || !timeParam) {
+        this.endDrag();
+        this.endExportHandleDrag();
+        this.resetExportMode();
+        this.cameraName = nextCamera;
+        this.controller.setCamera(this.cameraName);
+      }
+
+      if (timeParam) {
+        const parsedTime = Date.parse(timeParam);
+        if (Number.isFinite(parsedTime) && parsedTime <= Date.now()) {
+          this.setWindow(
+            Math.min(Date.now(), parsedTime + this.windowDuration / 2),
+          );
+          this.seek(parsedTime);
+          return;
+        }
+      }
       this.loadRanges();
     });
   }

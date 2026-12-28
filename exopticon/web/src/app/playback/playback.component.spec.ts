@@ -97,6 +97,33 @@ describe("PlaybackComponent", () => {
     expect(params.observers.length).toBe(0);
   });
 
+  it("centers the timeline and seeks when a ?time= query parameter is supplied", () => {
+    const queryParams = new Subject<ParamMap>();
+    const deepLinked = new PlaybackComponent(
+      {
+        paramMap: params,
+        queryParamMap: queryParams,
+      } as unknown as ActivatedRoute,
+      recordings,
+      { markForCheck: () => {} } as ChangeDetectorRef,
+    );
+    const seek = spyOn(deepLinked, "seek");
+    try {
+      deepLinked.ngOnInit();
+      const targetIso = "2026-12-27T12:00:00.000Z";
+      const targetMs = Date.parse(targetIso);
+      params.next(convertToParamMap({ camera_name: "front" }));
+      queryParams.next(convertToParamMap({ time: targetIso }));
+
+      expect(deepLinked.cameraName).toBe("front");
+      expect(deepLinked.windowStart).toBeLessThanOrEqual(targetMs);
+      expect(deepLinked.windowEnd).toBeGreaterThanOrEqual(targetMs);
+      expect(seek).toHaveBeenCalledWith(targetMs);
+    } finally {
+      deepLinked.ngOnDestroy();
+    }
+  });
+
   it("keeps the displayed timestamp while navigating timeline windows", () => {
     component.controller.state = {
       phase: "paused",

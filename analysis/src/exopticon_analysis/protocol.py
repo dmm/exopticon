@@ -130,9 +130,10 @@ class TrackPayload:
     best_frame_time_us: int
     best_bbox: BBox
     observations: list[TrackObservation] = field(default_factory=list)
+    snapshot_jpeg_b64: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "camera_name": self.camera_name,
             "worker_track_id": self.worker_track_id,
             "label": self.label,
@@ -146,9 +147,13 @@ class TrackPayload:
             "best_bbox": self.best_bbox.to_dict(),
             "observations": [obs.to_dict() for obs in self.observations],
         }
+        if self.snapshot_jpeg_b64 is not None:
+            data["snapshot_jpeg_b64"] = self.snapshot_jpeg_b64
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> TrackPayload:
+        raw_snap = data.get("snapshot_jpeg_b64")
         return cls(
             camera_name=str(data["camera_name"]),
             worker_track_id=int(data["worker_track_id"]),
@@ -164,6 +169,7 @@ class TrackPayload:
             observations=[
                 TrackObservation.from_dict(o) for o in data.get("observations", [])
             ],
+            snapshot_jpeg_b64=str(raw_snap) if raw_snap is not None else None,
         )
 
 

@@ -1,6 +1,6 @@
 /*
  * Exopticon - A free video surveillance system.
- * Copyright (C) 2021 David Matthew Mattli <dmm@mattli.us>
+ * Copyright (C) 2021-2026 David Matthew Mattli <dmm@mattli.us>
  *
  * This file is part of Exopticon.
  *
@@ -18,169 +18,171 @@
  * along with Exopticon.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+import { DatePipe } from "@angular/common";
 import {
+  ChangeDetectionStrategy,
   ChangeDetectorRef,
   Component,
+  OnDestroy,
   OnInit,
-  ChangeDetectionStrategy,
 } from "@angular/core";
-import { ActivatedRoute, Router } from "@angular/router";
-import { DateTimeFormatter, Instant, ZonedDateTime } from "@js-joda/core";
-import { Observable } from "rxjs";
-import { map } from "rxjs/operators";
-import { Event, EventService } from "../event.service";
-import { User, UserService } from "../user.service";
-import { AsyncPipe } from "@angular/common";
-
-enum EventListState {
-  Loading,
-  Loaded,
-}
+import { FormsModule } from "@angular/forms";
+import { ActivatedRoute, Router, RouterLink } from "@angular/router";
+import { Subscription } from "rxjs";
+import { Camera } from "../camera";
+import { CameraService } from "../camera.service";
+import { EventService, ObjectTrackSummary } from "../event.service";
 
 @Component({
   selector: "app-event-list",
   templateUrl: "./event-list.component.html",
   styleUrls: ["./event-list.component.css"],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [AsyncPipe],
+  imports: [DatePipe, FormsModule, RouterLink],
 })
-export class EventListComponent implements OnInit {
-  public eventListState = EventListState;
-  public selectedEvent: number = -1;
-  public state: EventListState = EventListState.Loading;
-  public now = ZonedDateTime.now();
-
-  events$!: Observable<Event[]>;
-  user$!: Observable<User>;
-  offset: number = 0;
+export class EventListComponent implements OnInit, OnDestroy {
+  loading = true;
+  error = false;
+  offset = 0;
+  selectedCamera = "";
+  selectedDay = new Date();
+  tracks: ObjectTrackSummary[] = [];
+  cameras: Camera[] = [];
+  private cameraNames = new Map<string, string>();
+  private routeSubscription?: Subscription;
+  private camerasSubscription?: Subscription;
+  private tracksRequest?: Subscription;
 
   constructor(
     private route: ActivatedRoute,
     private router: Router,
     private eventService: EventService,
-    private userService: UserService,
+    private cameraService: CameraService,
     private changeDetector: ChangeDetectorRef,
   ) {}
 
   ngOnInit(): void {
-    this.user$ = this.userService.getUser();
-    this.refreshEvents();
-    this.user$.subscribe((user) => {
-      console.log("USER UPDATED");
-      this.route.queryParams.subscribe((params) => {
-        console.log(params);
-        if (params["offset"]) {
-          console.log("OFFSET UPDATED");
-          this.offset = parseInt(params["offset"], 10);
-          this.refreshEvents();
-        }
-      });
+    this.camerasSubscription = this.cameraService.getCameras().subscribe({
+      next: (cameras) => {
+        this.cameras = cameras;
+        this.cameraNames = new Map(
+          cameras.map((c) => [c.metadata.name, c.metadata.displayName]),
+        );
+        this.changeDetector.markForCheck();
+      },
+      error: () => {
+        // Camera display names fall back to raw camera_name if camera list fails.
+      },
     });
-    this.refreshEvents();
+
+    this.routeSubscription = this.route.queryParamMap.subscribe((params) => {
+      const rawOffset = Number.parseInt(params.get("offset") ?? "0", 10);
+      this.offset =
+        Number.isFinite(rawOffset) && rawOffset >= 0 ? rawOffset : 0;
+      this.selectedCamera = params.get("camera") ?? "";
+      this.refreshTracks();
+    });
   }
 
-  formatInstant(instant: Instant): string {
-    let d: ZonedDateTime = ZonedDateTime.ofInstant(instant, this.now.zone());
-    return d.format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
+  ngOnDestroy(): void {
+    this.routeSubscription?.unsubscribe();
+    this.camerasSubscription?.unsubscribe();
+    this.tracksRequest?.unsubscribe();
   }
 
-  refreshEvents(): void {
-    this.state = EventListState.Loading;
-    this.selectedEvent = -1;
+  refreshTracks(): void {
+    this.tracksRequest?.unsubscribe();
+    this.loading = true;
+    this.error = false;
+    this.selectedDay = this.computeSelectedDay(this.offset);
+    const begin = new Date(
+      this.selectedDay.getFullYear(),
+      this.selectedDay.getMonth(),
+      this.selectedDay.getDate(),
+      0,
+      0,
+      0,
+      0,
+    );
+    const end = new Date(
+      this.selectedDay.getFullYear(),
+      this.selectedDay.getMonth(),
+      this.selectedDay.getDate() + 1,
+      0,
+      0,
+      0,
+      0,
+    );
     this.changeDetector.markForCheck();
-    this.user$.subscribe((user) => {
-      this.now = ZonedDateTime.now().minusDays(this.offset);
-      let startOfDay = this.now
-        .withHour(0)
-        .withMinute(0)
-        .withSecond(0)
-        .toInstant();
-      let endOfDay = this.now
-        .withHour(23)
-        .withMinute(59)
-        .withSecond(59)
-        .toInstant();
-      this.events$ = this.eventService.getEvents(startOfDay, endOfDay).pipe(
-        map((events) => {
-          let groups = this.groupEvents(events);
-          this.state = EventListState.Loaded;
-          console.log(groups);
-          return groups;
-        }),
-      );
-      this.changeDetector.markForCheck();
-    });
+
+    this.tracksRequest = this.eventService
+      .getTracks(begin, end, this.selectedCamera || undefined)
+      .subscribe({
+        next: (tracks) => {
+          this.tracks = tracks;
+          this.loading = false;
+          this.changeDetector.markForCheck();
+        },
+        error: () => {
+          this.tracks = [];
+          this.loading = false;
+          this.error = true;
+          this.changeDetector.markForCheck();
+        },
+      });
   }
 
-  addDuration(offset: number): void {
-    if (offset < 0 && this.offset === 0) {
+  addDuration(delta: number): void {
+    const nextOffset = Math.max(0, this.offset + delta);
+    if (nextOffset === this.offset) {
       return;
     }
-    this.offset += offset;
-    this.router.navigate([], {
-      relativeTo: this.route,
-      queryParams: { offset: this.offset },
-      queryParamsHandling: "merge",
-    });
+    this.updateQueryParams(nextOffset, this.selectedCamera);
   }
 
   resetDuration(): void {
-    this.offset = 0;
+    this.updateQueryParams(0, this.selectedCamera);
+  }
+
+  onCameraFilterChange(cameraName: string): void {
+    this.updateQueryParams(this.offset, cameraName);
+  }
+
+  cameraDisplayName(cameraName: string): string {
+    return this.cameraNames.get(cameraName) ?? cameraName;
+  }
+
+  durationSeconds(track: ObjectTrackSummary): string {
+    const ms = Math.max(
+      0,
+      Date.parse(track.endTime) - Date.parse(track.startTime),
+    );
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+
+  confidencePercent(track: ObjectTrackSummary): string {
+    return `${Math.round(track.maxConfidence * 100)}%`;
+  }
+
+  snapshotUrl(track: ObjectTrackSummary): string {
+    return this.eventService.snapshotUrl(track.id);
+  }
+
+  private computeSelectedDay(offsetDays: number): Date {
+    const day = new Date();
+    day.setHours(0, 0, 0, 0);
+    day.setDate(day.getDate() - offsetDays);
+    return day;
+  }
+
+  private updateQueryParams(offset: number, camera: string): void {
     this.router.navigate([], {
       relativeTo: this.route,
-      queryParams: { offset: this.offset },
+      queryParams: {
+        offset: offset > 0 ? offset : null,
+        camera: camera || null,
+      },
       queryParamsHandling: "merge",
     });
-  }
-
-  onEventClick(index: number): void {
-    this.selectedEvent = index;
-  }
-
-  groupEventList(events: Event[]): Array<Event[]> {
-    let groups: Event[][] = [];
-    let activeGroup = new Array<Event>();
-
-    events.forEach((e) => {
-      if (activeGroup.length == 0) {
-        activeGroup.push(e);
-      } else {
-        if (activeGroup.some((x) => x.interval.overlaps(e.interval))) {
-          activeGroup.push(e);
-        } else {
-          groups.push(activeGroup);
-          activeGroup = [e];
-        }
-      }
-    });
-
-    if (activeGroup.length > 0) {
-      groups.push(activeGroup);
-    }
-    return groups;
-  }
-
-  groupEvents(events: Event[]): Array<Event> {
-    let mainGroups: Event[] = [];
-    let cameraGroups = events.reduce((r, a) => {
-      let arr = r.get(a.cameraId) ?? [];
-      arr.push(a);
-      r.set(a.cameraId, arr);
-      return r;
-    }, new Map<number, Event[]>());
-
-    cameraGroups.forEach((value, key) => {
-      let overlapping = this.groupEventList(value);
-      let longestEvents = overlapping.map((ev) => {
-        return ev.reduce((acc, val) => {
-          return val.interval.toDuration().toMillis() >
-            acc.interval.toDuration().toMillis()
-            ? val
-            : acc;
-        });
-      });
-      mainGroups = mainGroups.concat(longestEvents);
-    });
-    return mainGroups.sort((a, b) => b.beginTime.compareTo(a.beginTime));
   }
 }

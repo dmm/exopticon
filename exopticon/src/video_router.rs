@@ -18,7 +18,10 @@
  * along with Exopticon.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use crate::onvif_actor::KeyframeRequestGate;
 use exserial::models::PacketEncoding;
@@ -30,11 +33,16 @@ use crate::{
 
 type VideoPacketVec = Vec<(ClientId, mpsc::Sender<VideoPacket>)>;
 
+struct VideoTap {
+    sender: mpsc::Sender<VideoPacket>,
+    enabled_cameras: HashSet<String>,
+}
+
 pub struct VideoRouter {
     // camera name → list of (client_id, sender) pairs
     subscriptions: Arc<RwLock<HashMap<String, VideoPacketVec>>>,
     keyframe_requests: RwLock<HashMap<String, Arc<KeyframeRequestGate>>>,
-    video_tap: RwLock<Option<mpsc::Sender<VideoPacket>>>,
+    video_tap: RwLock<Option<VideoTap>>,
 }
 
 impl VideoRouter {
@@ -46,8 +54,21 @@ impl VideoRouter {
         }
     }
 
-    pub async fn register_video_tap(&self, sender: mpsc::Sender<VideoPacket>) {
-        *self.video_tap.write().await = Some(sender);
+    pub async fn register_video_tap(
+        &self,
+        sender: mpsc::Sender<VideoPacket>,
+        enabled_cameras: HashSet<String>,
+    ) {
+        *self.video_tap.write().await = Some(VideoTap {
+            sender,
+            enabled_cameras,
+        });
+    }
+
+    pub async fn set_video_tap_cameras(&self, enabled_cameras: HashSet<String>) {
+        if let Some(tap) = self.video_tap.write().await.as_mut() {
+            tap.enabled_cameras = enabled_cameras;
+        }
     }
 
     pub async fn clear_video_tap(&self) {
@@ -112,8 +133,9 @@ impl VideoRouter {
     pub async fn send_video(&self, packet: VideoPacket) {
         if matches!(packet.encoding, PacketEncoding::H264)
             && let Some(tap) = self.video_tap.read().await.as_ref()
+            && tap.enabled_cameras.contains(&packet.camera_name)
             && matches!(
-                tap.try_send(packet.clone()),
+                tap.sender.try_send(packet.clone()),
                 Err(mpsc::error::TrySendError::Full(_))
             )
         {
@@ -191,10 +213,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn video_tap_receives_only_h264_and_never_blocks_when_full() {
+    async fn video_tap_receives_only_enabled_h264_and_never_blocks_when_full() {
         let router = VideoRouter::new();
         let (tap_tx, mut tap_rx) = mpsc::channel(1);
-        router.register_video_tap(tap_tx).await;
+        router
+            .register_video_tap(tap_tx, HashSet::from(["front".to_string()]))
+            .await;
 
         let make_pkt = |camera: &str, encoding: PacketEncoding, data: Vec<u8>| VideoPacket {
             camera_name: camera.to_string(),
@@ -204,18 +228,21 @@ mod tests {
             duration: 66_667,
         };
 
-        // Audio packet is filtered out before hitting the tap.
+        // Audio packet and non-enabled camera packets are filtered out before hitting the tap.
         router
             .send_video(make_pkt("front", PacketEncoding::PCMU, vec![1, 2, 3]))
             .await;
+        router
+            .send_video(make_pkt("back", PacketEncoding::H264, vec![0, 0, 1, 0x65]))
+            .await;
         assert!(tap_rx.try_recv().is_err());
 
-        // First H.264 fills the 1-slot channel; second drops cleanly without blocking.
+        // First H.264 for enabled camera fills the 1-slot channel; second drops cleanly without blocking.
         router
             .send_video(make_pkt("front", PacketEncoding::H264, vec![0, 0, 1, 0x65]))
             .await;
         router
-            .send_video(make_pkt("back", PacketEncoding::H264, vec![0, 0, 1, 0x41]))
+            .send_video(make_pkt("front", PacketEncoding::H264, vec![0, 0, 1, 0x41]))
             .await;
 
         let received = tap_rx.try_recv().expect("first H.264 packet delivered");
@@ -223,9 +250,23 @@ mod tests {
         assert_eq!(received.data, vec![0, 0, 1, 0x65]);
         assert!(tap_rx.try_recv().is_err());
 
+        // Live camera filter update enables "back" and disables "front".
+        router
+            .set_video_tap_cameras(HashSet::from(["back".to_string()]))
+            .await;
+        router
+            .send_video(make_pkt("front", PacketEncoding::H264, vec![7]))
+            .await;
+        router
+            .send_video(make_pkt("back", PacketEncoding::H264, vec![8]))
+            .await;
+        let received = tap_rx.try_recv().expect("back H.264 packet delivered");
+        assert_eq!(received.camera_name, "back");
+        assert_eq!(received.data, vec![8]);
+
         router.clear_video_tap().await;
         router
-            .send_video(make_pkt("front", PacketEncoding::H264, vec![9]))
+            .send_video(make_pkt("back", PacketEncoding::H264, vec![9]))
             .await;
         assert!(tap_rx.try_recv().is_err());
     }

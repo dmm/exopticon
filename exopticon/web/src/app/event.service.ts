@@ -1,6 +1,6 @@
 /*
  * Exopticon - A free video surveillance system.
- * Copyright (C) 2021 David Matthew Mattli <dmm@mattli.us>
+ * Copyright (C) 2021-2026 David Matthew Mattli <dmm@mattli.us>
  *
  * This file is part of Exopticon.
  *
@@ -18,40 +18,31 @@
  * along with Exopticon.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-import { HttpClient } from "@angular/common/http";
+import { HttpClient, HttpParams } from "@angular/common/http";
 import { Injectable } from "@angular/core";
-import { Instant } from "@js-joda/core";
-import { Interval } from "@js-joda/extra";
 import { Observable } from "rxjs";
-import { map } from "rxjs/operators";
 
-interface EventDto {
-  id: string;
-  tag: string;
-  cameraId: number;
-  beginTime: string;
-  endTime: string;
-  observations: number[];
+export interface TrackBoundingBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
 }
 
-export class Event {
-  readonly id: string;
-  readonly tag: string;
-  readonly cameraId: number;
-  readonly beginTime: Instant;
-  readonly endTime: Instant;
-  readonly interval: Interval;
-  observations: number[];
-
-  constructor(dto: EventDto) {
-    this.id = dto.id;
-    this.tag = dto.tag;
-    this.cameraId = dto.cameraId;
-    this.beginTime = Instant.parse(dto.beginTime);
-    this.endTime = Instant.parse(dto.endTime);
-    this.interval = Interval.of(this.beginTime, this.endTime);
-    this.observations = dto.observations;
-  }
+export interface ObjectTrackSummary {
+  id: number;
+  cameraName: string;
+  label: string;
+  state: "Confirmed" | "Closed";
+  startTime: string;
+  confirmedTime: string;
+  endTime: string;
+  detectionCount: number;
+  maxConfidence: number;
+  meanConfidence: number;
+  bestFrameTime: string;
+  bestBbox: TrackBoundingBox;
+  hasSnapshot: boolean;
 }
 
 @Injectable({
@@ -60,9 +51,21 @@ export class Event {
 export class EventService {
   constructor(private http: HttpClient) {}
 
-  getEvents(beginTime: Instant, endTime: Instant): Observable<Event[]> {
-    return this.http
-      .get<EventDto[]>(`/v1/events?begin_time=${beginTime}&end_time=${endTime}`)
-      .pipe(map((dtos) => dtos.map((d) => new Event(d))));
+  getTracks(
+    beginTime: Date,
+    endTime: Date,
+    cameraName?: string,
+  ): Observable<ObjectTrackSummary[]> {
+    let params = new HttpParams()
+      .set("begin_time", beginTime.toISOString())
+      .set("end_time", endTime.toISOString());
+    if (cameraName) {
+      params = params.set("camera_name", cameraName);
+    }
+    return this.http.get<ObjectTrackSummary[]>("/v1/tracks", { params });
+  }
+
+  snapshotUrl(trackId: number): string {
+    return `/v1/tracks/${trackId}/snapshot`;
   }
 }

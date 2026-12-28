@@ -42,6 +42,7 @@ export interface CameraSpec {
   streamSource: StreamSource;
   ptz: PtzSettings | null;
   enabled: boolean;
+  analysisEnabled?: boolean;
 }
 
 export interface CameraStatus {

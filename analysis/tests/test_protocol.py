@@ -53,6 +53,7 @@ def _sample_track() -> TrackPayload:
                 bbox=BBox(x1=100.0, y1=230.0, x2=290.0, y2=660.0),
             )
         ],
+        snapshot_jpeg_b64="/9j/4AAQ",
     )
 
 

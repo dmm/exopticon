@@ -40,6 +40,7 @@ pub struct CameraSpec {
     pub stream_source: StreamSource,
     pub ptz: Option<PtzSettings>,
     pub enabled: bool,
+    pub analysis_enabled: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, Clone)]

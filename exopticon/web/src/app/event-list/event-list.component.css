@@ -1,6 +1,6 @@
 /*
  * Exopticon - A free video surveillance system.
- * Copyright (C) 2021 David Matthew Mattli <dmm@mattli.us>
+ * Copyright (C) 2021-2026 David Matthew Mattli <dmm@mattli.us>
  *
  * This file is part of Exopticon.
  *
@@ -21,7 +21,9 @@
 .top-bar {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   flex-wrap: wrap;
+  gap: 10px;
   margin-top: 10px;
   padding: 10px;
   border-top: 1px solid;
@@ -29,99 +31,119 @@
 
 .top-bar > .title {
   flex: 1 1 auto;
-  width: 90px;
 }
 
 .top-bar > .navigation {
   flex: 1 1 auto;
   display: flex;
   justify-content: flex-end;
+  align-items: center;
   flex-wrap: wrap;
+  gap: 6px;
+}
+
+.top-bar > .navigation > .camera-filter {
+  height: 44px;
+  padding: 0 10px;
 }
 
 .top-bar > .navigation > button.refresh {
-  margin-right: 20px;
+  margin-right: 12px;
 }
 
 .top-bar > .navigation > button {
-  margin-left: 5px;
-  height: 50px;
+  height: 44px;
+}
+
+.status-message {
+  padding: 2rem 1rem;
+  text-align: center;
+  opacity: 0.8;
 }
 
 .events-wrapper {
   display: grid;
   max-width: 100%;
-  grid-template-columns: repeat(auto-fit, 600px);
-  grid-template-rows: 1fr;
-  flex-wrap: wrap;
-  justify-content: space-around;
-
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   grid-gap: 1rem;
-}
-
-@media (max-width: 600px) {
-  .events-wrapper {
-    grid-template-columns: 1fr;
-    grid-gap: 0;
-  }
-
-  .top-bar > .navigation {
-    flex-direction: column;
-    justify-content: center;
-  }
-
-  .top-bar > .navigation > button,
-  .top-bar > .navigation > button.refresh {
-    margin: 0 0 10px 0;
-  }
-}
-
-.events-wrapper > .no-events {
-  grid-column: 1 / 5;
-  text-align: center;
+  padding: 10px;
 }
 
 .event {
-  display: grid;
-  grid-template-columns: 1fr;
-  grid-template-rows: 25px 1fr;
+  display: flex;
+  flex-direction: column;
+  text-decoration: none;
+  color: inherit;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.event:hover {
+  border-color: rgba(255, 255, 255, 0.45);
+}
+
+.event > .info {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 0.9rem;
+}
+
+.event > .info > .camera-name {
+  font-weight: 600;
+}
+
+.event > .info .live-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: #c62828;
+  color: #fff;
+  font-size: 0.75rem;
+  font-weight: 600;
 }
 
 .event > .ratio {
   position: relative;
   padding-top: 56.25%;
-}
-
-.event > .ratio > .info {
-  grid-column: 1/4;
-  grid-row: 1;
+  background: #111;
 }
 
 .event > .ratio > img,
-.event > .ratio > video {
-  grid-column: 1 / 3;
-  grid-row: 1 / 3;
+.event > .ratio > .no-preview {
   position: absolute;
   top: 0;
   left: 0;
-  bottom: 0;
-  right: 0;
   width: 100%;
   height: 100%;
-  object-fit: contain;
-  grid-column: 1/5;
-  grid-row: 2/5;
 }
 
-.event > .ratio > .playbutton {
-  position: absolute;
-  margin-top: -26px;
-  margin-left: -20px;
-  top: 50%;
-  left: 50%;
-  width: 40px;
-  height: 52px;
-  user-select: none;
-  z-index: 10;
-  font-size: 50px;
+.event > .ratio > img {
+  object-fit: contain;
+}
+
+.event > .ratio > .no-preview {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.6;
+}
+
+@media (max-width: 600px) {
+  .events-wrapper {
+    grid-template-columns: 1fr;
+  }
+
+  .top-bar > .navigation {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .top-bar > .navigation > button.refresh {
+    margin-right: 0;
+  }
 }

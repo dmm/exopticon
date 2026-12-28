@@ -134,3 +134,20 @@ def test_streaming_lifecycle_events_emit_confirmed_updated_and_closed_in_order()
     ev_close = tracker.drain_events()
     assert [e.kind for e in ev_close] == ["track_closed"]
     assert tracker.active_confirmed_count == 0
+
+
+def test_retain_finished_false_does_not_accumulate_closed_tracks_in_memory() -> None:
+    tracker = ObjectTracker(
+        "front",
+        1920,
+        1080,
+        TrackerConfig(confirm_min_hits=1, confirm_min_peak_confidence=0.5, confirmed_max_age_sec=1.0),
+        retain_finished=False,
+    )
+
+    tracker.update(1_000_000, [_person(100, 100, 200, 300, conf=0.9)])
+    tracker.expire(3_000_000)
+    ev = tracker.drain_events()
+    assert [e.kind for e in ev] == ["track_confirmed", "track_closed"]
+    tracks, _ = tracker.finalize()
+    assert tracks == []

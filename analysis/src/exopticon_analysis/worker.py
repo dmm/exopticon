@@ -15,6 +15,7 @@ Runs a 2-thread architecture over EXOPTICON's stdin/stdout wire protocol:
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import math
 import queue
@@ -24,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, BinaryIO, Callable, Protocol
 
 from .protocol import (
+    BBox,
     CameraRemovedMessage,
     LogEvent,
     MetricsEvent,
@@ -31,8 +33,9 @@ from .protocol import (
     ProtocolError,
     ReadyEvent,
     ShutdownMessage,
-    read_inbound_frame,
+    TrackEvent,
     open_protocol_streams,
+    read_inbound_frame,
     write_worker_event_frame,
 )
 from .tracker import ObjectTracker, TrackerConfig
@@ -180,10 +183,17 @@ class _CameraDecodeState:
 
 
 @dataclass(slots=True)
+class _TrackSnapshot:
+    jpeg_bytes: bytes
+    dirty: bool = True
+
+
+@dataclass(slots=True)
 class _CameraTrackState:
     tracker: ObjectTracker
     last_time_us: int
     last_wall_sec: float
+    snapshots: dict[int, _TrackSnapshot] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -194,7 +204,66 @@ class _InferenceState:
     analyzed_frames: int = 0
     window_latencies_ms: list[float] = field(default_factory=list)
     last_metrics_wall: float = field(default_factory=time.perf_counter)
+    last_expire_wall: float = field(default_factory=time.perf_counter)
     rr_cursor: int = 0
+
+
+_SNAPSHOT_MAX_WIDTH = 640
+_SNAPSHOT_JPEG_QUALITY = 80
+
+
+def _encode_snapshot_jpeg(
+    tensor_chw: torch.Tensor,
+    transform: LetterboxTransform,
+    bbox: BBox,
+) -> bytes | None:
+    """Unpad a letterboxed GPU frame, draw the detection box, and encode JPEG bytes."""
+    import cv2
+    import torch
+    import torch.nn.functional as F
+
+    _, in_h, in_w = tensor_chw.shape
+    pad_x = max(0, int(round(transform.pad_x)))
+    pad_y = max(0, int(round(transform.pad_y)))
+    unpad_w = max(1, min(in_w - pad_x, int(round(transform.orig_w / transform.scale_x))))
+    unpad_h = max(1, min(in_h - pad_y, int(round(transform.orig_h / transform.scale_y))))
+
+    with torch.inference_mode():
+        crop = tensor_chw[:, pad_y : pad_y + unpad_h, pad_x : pad_x + unpad_w]
+        if unpad_w > _SNAPSHOT_MAX_WIDTH:
+            out_w = _SNAPSHOT_MAX_WIDTH
+            out_h = max(1, int(round(unpad_h * (out_w / unpad_w))))
+            crop = F.interpolate(
+                crop.unsqueeze(0).float(),
+                size=(out_h, out_w),
+                mode="bilinear",
+                align_corners=False,
+            ).squeeze(0)
+        else:
+            out_h, out_w = unpad_h, unpad_w
+        rgb = (
+            (crop.float().clamp(0.0, 1.0) * 255.0)
+            .byte()
+            .permute(1, 2, 0)
+            .contiguous()
+            .cpu()
+            .numpy()
+        )
+
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    sx = out_w / max(1, transform.orig_w)
+    sy = out_h / max(1, transform.orig_h)
+    x1 = max(0, min(out_w - 1, int(round(bbox.x1 * sx))))
+    y1 = max(0, min(out_h - 1, int(round(bbox.y1 * sy))))
+    x2 = max(0, min(out_w - 1, int(round(bbox.x2 * sx))))
+    y2 = max(0, min(out_h - 1, int(round(bbox.y2 * sy))))
+    if x2 > x1 and y2 > y1:
+        cv2.rectangle(bgr, (x1, y1), (x2, y2), (80, 220, 0), 2)
+
+    ok, encoded = cv2.imencode(
+        ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), _SNAPSHOT_JPEG_QUALITY]
+    )
+    return encoded.tobytes() if ok else None
 
 
 def _percentile(sorted_vals: list[float], pct: float) -> float:
@@ -272,13 +341,37 @@ class GpuAnalysisWorker:
             ),
         )
 
+    def _emit_track_events(
+        self,
+        out_stream: BinaryIO,
+        cam_state: _CameraTrackState,
+        events: list[TrackEvent],
+    ) -> None:
+        for ev in events:
+            tid = ev.track.worker_track_id
+            snap = cam_state.snapshots.get(tid)
+            if snap is not None and (ev.kind == "track_confirmed" or snap.dirty):
+                ev.track.snapshot_jpeg_b64 = base64.b64encode(snap.jpeg_bytes).decode(
+                    "ascii"
+                )
+                snap.dirty = False
+            if ev.kind == "track_closed":
+                cam_state.snapshots.pop(tid, None)
+            write_worker_event_frame(out_stream, ev)
+
+        active_ids = cam_state.tracker.active_track_ids
+        for tid in [k for k in cam_state.snapshots if k not in active_ids]:
+            cam_state.snapshots.pop(tid, None)
+
     def _finalize_camera_tracker(self, state: _InferenceState, camera_name: str) -> None:
         cam_state = state.track_states.pop(camera_name, None)
         if cam_state is None:
             return
         cam_state.tracker.finalize()
-        for ev in cam_state.tracker.drain_events():
-            write_worker_event_frame(state.out_stream, ev)
+        self._emit_track_events(
+            state.out_stream, cam_state, cam_state.tracker.drain_events()
+        )
+        cam_state.snapshots.clear()
 
     def _drain_control_commands(self, state: _InferenceState) -> None:
         while True:
@@ -359,6 +452,7 @@ class GpuAnalysisWorker:
                         item.transform.orig_w,
                         item.transform.orig_h,
                         self.config.tracker,
+                        retain_finished=False,
                     ),
                     last_time_us=item.time_us,
                     last_wall_sec=t_done,
@@ -368,11 +462,21 @@ class GpuAnalysisWorker:
                 cam_state.last_time_us = max(cam_state.last_time_us, item.time_us)
                 cam_state.last_wall_sec = t_done
 
-            cam_state.tracker.update(item.time_us, dets)
-            for ev in cam_state.tracker.drain_events():
-                write_worker_event_frame(state.out_stream, ev)
+            best_updates = cam_state.tracker.update(item.time_us, dets)
+            for track_id, bbox in best_updates:
+                jpeg = _encode_snapshot_jpeg(item.tensor_chw, item.transform, bbox)
+                if jpeg is not None:
+                    cam_state.snapshots[track_id] = _TrackSnapshot(
+                        jpeg_bytes=jpeg, dirty=True
+                    )
+            self._emit_track_events(
+                state.out_stream, cam_state, cam_state.tracker.drain_events()
+            )
 
     def _expire_idle_tracks(self, state: _InferenceState, now_wall: float) -> None:
+        if (now_wall - state.last_expire_wall) < 0.5:
+            return
+        state.last_expire_wall = now_wall
         max_age = self.config.tracker.confirmed_max_age_sec
         for cam_state in state.track_states.values():
             if cam_state.tracker.active_confirmed_count == 0:
@@ -382,8 +486,9 @@ class GpuAnalysisWorker:
                 continue
             synthetic_us = cam_state.last_time_us + int(round(idle_sec * 1_000_000.0))
             cam_state.tracker.expire(synthetic_us)
-            for ev in cam_state.tracker.drain_events():
-                write_worker_event_frame(state.out_stream, ev)
+            self._emit_track_events(
+                state.out_stream, cam_state, cam_state.tracker.drain_events()
+            )
 
     def _maybe_emit_periodic_metrics(
         self, state: _InferenceState, now_wall: float
@@ -408,11 +513,13 @@ class GpuAnalysisWorker:
                 batch_items = self._take_next_batch(state)
                 if batch_items:
                     self._run_batch(state, batch_items)
-                    continue
 
                 now = time.perf_counter()
                 self._expire_idle_tracks(state, now)
                 self._maybe_emit_periodic_metrics(state, now)
+
+                if batch_items:
+                    continue
 
                 if self._stop_event.is_set() and self._control_queue.empty():
                     break
@@ -522,6 +629,7 @@ class GpuAnalysisWorker:
             self._ready_signal.set()
 
     def run(self, in_stream: BinaryIO, out_stream: BinaryIO) -> int:
+        import cv2  # noqa: F401 - warm up OpenCV import before serving frames
         import torch
 
         self.detector.warmup(min(self.config.max_batch_size, 4))

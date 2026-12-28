@@ -23,6 +23,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use chrono::{Duration as ChronoDuration, Utc};
 use futures::{StreamExt, stream::FuturesUnordered};
 use tokio::task::spawn_blocking;
 
@@ -30,6 +31,8 @@ use crate::{
     file_deletion_actor::FileDeletionActor,
     metrics::{StorageGroupUsageRegistry, record_retention_error, record_retention_run_at},
 };
+
+const FALLBACK_TRACK_RETENTION_DAYS: i64 = 30;
 
 pub struct FileDeletionSupervisor {
     db: crate::db::Service,
@@ -79,6 +82,23 @@ impl FileDeletionSupervisor {
             Err(err) => {
                 record_retention_error();
                 error!("Retention group refresh task failed: {err}");
+            }
+        }
+
+        let db = self.db.clone();
+        let fallback_cutoff = Utc::now() - ChronoDuration::days(FALLBACK_TRACK_RETENTION_DAYS);
+        match spawn_blocking(move || db.prune_old_object_tracks(fallback_cutoff)).await {
+            Ok(Ok(pruned)) if pruned > 0 => {
+                info!("Pruned {pruned} expired object track(s)");
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                record_retention_error();
+                error!("Could not prune expired object tracks: {err}");
+            }
+            Err(err) => {
+                record_retention_error();
+                error!("Object track prune task failed: {err}");
             }
         }
     }

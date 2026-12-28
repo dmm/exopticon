@@ -18,6 +18,8 @@
  * along with Exopticon.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+use std::collections::HashSet;
+
 use diesel::{Connection, ExpressionMethods, QueryDsl, RunQueryDsl};
 
 use crate::{
@@ -48,6 +50,7 @@ pub struct Camera {
     pub ptz_enabled: bool,
     pub ptz_device_url: Option<String>,
     pub ptz_profile_token: Option<String>,
+    pub analysis_enabled: bool,
 }
 
 impl Camera {
@@ -111,6 +114,7 @@ impl From<Camera> for crate::api::cameras::Camera {
                     y_step_size: c.ptz_y_step_size,
                 }),
                 enabled: c.enabled,
+                analysis_enabled: c.analysis_enabled,
             },
             status,
         }
@@ -151,5 +155,17 @@ impl super::Service {
             .into_iter()
             .map(std::convert::Into::into)
             .collect())
+    }
+
+    pub fn fetch_analysis_enabled_cameras(&self) -> Result<HashSet<String>, super::Error> {
+        db_read!(self, |conn| {
+            let names: Vec<String> = cameras::table
+                .filter(cameras::deletion_state.eq(super::configuration::ACTIVE))
+                .filter(cameras::enabled.eq(true))
+                .filter(cameras::analysis_enabled.eq(true))
+                .select(cameras::name)
+                .load(conn)?;
+            Ok(names.into_iter().collect())
+        })
     }
 }

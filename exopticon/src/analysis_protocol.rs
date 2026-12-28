@@ -58,6 +58,8 @@ pub struct TrackPayload {
     pub best_bbox: BoundingBox,
     #[serde(default)]
     pub observations: Vec<TrackObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_jpeg_b64: Option<String>,
 }
 
 /// JSON header for messages sent from EXOPTICON to the analysis worker on `stdin`.
@@ -313,6 +315,7 @@ mod tests {
                     y2: 660.0,
                 },
             }],
+            snapshot_jpeg_b64: Some("/9j/4AAQ".to_string()),
         }
     }
 

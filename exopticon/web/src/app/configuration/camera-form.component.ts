@@ -32,6 +32,7 @@ export class CameraFormComponent implements OnInit {
   streamType: StreamSource["type"] = "staticRtsp";
   storageGroupName = "";
   enabled = false;
+  analysisEnabled = false;
   rtspUrl = "";
   onvifDeviceUrl = "";
   onvifProfileToken = "";
@@ -56,6 +57,7 @@ export class CameraFormComponent implements OnInit {
     }
     this.storageGroupName = spec.storageGroupName;
     this.enabled = spec.enabled;
+    this.analysisEnabled = spec.analysisEnabled ?? false;
     this.streamType = spec.streamSource.type;
     if (spec.streamSource.type === "onvif") {
       this.onvifDeviceUrl = spec.streamSource.deviceUrl;
@@ -156,6 +158,9 @@ export class CameraFormComponent implements OnInit {
         ...(!original ? { storageGroupName: this.storageGroupName } : {}),
         ...(original?.enabled !== this.enabled
           ? { enabled: this.enabled }
+          : {}),
+        ...((original?.analysisEnabled ?? false) !== this.analysisEnabled
+          ? { analysisEnabled: this.analysisEnabled }
           : {}),
         ...(sourceChanged ? { streamSource: stream } : {}),
         ...(ptzChanged ? { ptz } : {}),

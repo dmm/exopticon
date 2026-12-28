@@ -18,7 +18,13 @@
  * along with Exopticon.  If not, see <http://www.gnu.org/licenses/>.
  */
 
-use std::{collections::HashMap, env, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    env,
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use chrono::Utc;
@@ -68,7 +74,7 @@ impl AnalysisWorkerSpec {
 }
 
 pub enum Command {
-    CameraRemoved(String),
+    ReloadCameras,
     Stop,
 }
 
@@ -109,6 +115,7 @@ pub struct AnalysisActor {
     spec: AnalysisWorkerSpec,
     command_receiver: mpsc::Receiver<Command>,
     active_tracks: HashMap<(String, u64), i64>,
+    enabled_cameras: HashSet<String>,
     shutdown_timeout: Duration,
 }
 
@@ -125,7 +132,23 @@ impl AnalysisActor {
             spec,
             command_receiver,
             active_tracks: HashMap::new(),
+            enabled_cameras: HashSet::new(),
             shutdown_timeout: ANALYSIS_SHUTDOWN_TIMEOUT,
+        }
+    }
+
+    async fn load_enabled_cameras(&self) -> HashSet<String> {
+        let db = self.db.clone();
+        match spawn_blocking(move || db.fetch_analysis_enabled_cameras()).await {
+            Ok(Ok(cameras)) => cameras,
+            Ok(Err(err)) => {
+                error!("Failed to load analysis-enabled cameras: {err}");
+                self.enabled_cameras.clone()
+            }
+            Err(err) => {
+                error!("Load analysis-enabled cameras task failed: {err}");
+                self.enabled_cameras.clone()
+            }
         }
     }
 
@@ -356,13 +379,16 @@ impl AnalysisActor {
 
     pub async fn run(mut self) -> anyhow::Result<()> {
         self.close_orphaned_tracks().await;
+        self.enabled_cameras = self.load_enabled_cameras().await;
         let (mut child, mut child_stdin, mut framed_stdout) = self.spawn_worker()?;
         let (packet_tx, mut packet_rx) =
             mpsc::channel::<VideoPacket>(ANALYSIS_PACKET_CHANNEL_CAPACITY);
-        self.video_router.register_video_tap(packet_tx).await;
+        self.video_router
+            .register_video_tap(packet_tx, self.enabled_cameras.clone())
+            .await;
 
         let mut graceful_stop = false;
-        let run_result: anyhow::Result<()> = loop {
+        let run_result: anyhow::Result<()> = 'run: loop {
             tokio::select! {
                 biased;
                 cmd = self.command_receiver.recv() => match cmd {
@@ -371,10 +397,22 @@ impl AnalysisActor {
                         graceful_stop = true;
                         break Ok(());
                     }
-                    Some(Command::CameraRemoved(camera_name)) => {
-                        let header = InboundHeader::CameraRemoved { camera_name };
-                        if let Err(err) = write_inbound_to_stdin(&mut child_stdin, &header, &[]).await {
-                            break Err(err);
+                    Some(Command::ReloadCameras) => {
+                        let next_enabled = self.load_enabled_cameras().await;
+                        self.video_router
+                            .set_video_tap_cameras(next_enabled.clone())
+                            .await;
+                        let removed: Vec<String> = self
+                            .enabled_cameras
+                            .difference(&next_enabled)
+                            .cloned()
+                            .collect();
+                        self.enabled_cameras = next_enabled;
+                        for camera_name in removed {
+                            let header = InboundHeader::CameraRemoved { camera_name };
+                            if let Err(err) = write_inbound_to_stdin(&mut child_stdin, &header, &[]).await {
+                                break 'run Err(err);
+                            }
                         }
                     }
                 },

@@ -85,10 +85,13 @@ class ObjectTracker:
         frame_width: int,
         frame_height: int,
         config: TrackerConfig | None = None,
+        *,
+        retain_finished: bool = True,
     ) -> None:
         self.camera_name = camera_name
         self._frame_diag = math.hypot(max(1, frame_width), max(1, frame_height))
         self.config = config or TrackerConfig()
+        self._retain_finished = retain_finished
 
         self._tentative_max_age_us = int(round(self.config.tentative_max_age_sec * _US_PER_SEC))
         self._confirmed_max_age_us = int(round(self.config.confirmed_max_age_sec * _US_PER_SEC))
@@ -104,6 +107,10 @@ class ObjectTracker:
     @property
     def active_confirmed_count(self) -> int:
         return sum(1 for t in self._active if t.confirmed)
+
+    @property
+    def active_track_ids(self) -> set[int]:
+        return {t.track_id for t in self._active}
 
     def drain_events(self) -> list[TrackEvent]:
         """Return and clear pending TrackEvents."""
@@ -140,7 +147,8 @@ class ObjectTracker:
             if age_us > max_age_us:
                 if track.confirmed:
                     closed = track.to_payload()
-                    self._finished_confirmed.append(closed)
+                    if self._retain_finished:
+                        self._finished_confirmed.append(closed)
                     self._pending_events.append(
                         TrackEvent(kind="track_closed", track=closed)
                     )
@@ -150,9 +158,16 @@ class ObjectTracker:
                 remaining.append(track)
         self._active = remaining
 
-    def update(self, time_us: int, detections: list[Detection]) -> None:
-        """Process detections for a single frame at `time_us`."""
+    def update(
+        self, time_us: int, detections: list[Detection]
+    ) -> list[tuple[int, BBox]]:
+        """Process detections for a single frame at `time_us`.
+
+        Returns `(track_id, bbox)` pairs for tracks whose best frame updated on
+        this frame so callers can lazily capture preview snapshots.
+        """
         self.expire(time_us)
+        best_frame_updates: list[tuple[int, BBox]] = []
 
         # Greedy best-score bipartite matching.
         candidates: list[tuple[float, int, int]] = []
@@ -188,6 +203,7 @@ class ObjectTracker:
                 track.best_frame_time_us = time_us
                 track.best_confidence = det.confidence
                 track.best_bbox = det.bbox
+                best_frame_updates.append((track.track_id, det.bbox))
 
             if time_us - track.last_obs_us >= self._obs_interval_us:
                 track.observations.append(
@@ -262,17 +278,21 @@ class ObjectTracker:
                 observations=[obs],
             )
             self._active.append(new_track)
+            best_frame_updates.append((track_id, det.bbox))
             if confirmed:
                 self._pending_events.append(
                     TrackEvent(kind="track_confirmed", track=new_track.to_payload())
                 )
+
+        return best_frame_updates
 
     def finalize(self) -> tuple[list[TrackPayload], int]:
         """Close all active tracks and return `(confirmed_tracks, tentative_discarded)`."""
         for track in self._active:
             if track.confirmed:
                 closed = track.to_payload()
-                self._finished_confirmed.append(closed)
+                if self._retain_finished:
+                    self._finished_confirmed.append(closed)
                 self._pending_events.append(
                     TrackEvent(kind="track_closed", track=closed)
                 )

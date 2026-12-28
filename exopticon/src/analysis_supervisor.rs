@@ -34,10 +34,8 @@ use crate::{
 
 const DEFAULT_RESTART_DELAY: Duration = Duration::from_secs(5);
 
-#[allow(dead_code)] // Restart and CameraRemoved will be wired into camera lifecycle routes.
 pub enum Command {
-    Restart,
-    CameraRemoved(String),
+    ReloadCameras,
     Shutdown,
 }
 
@@ -132,14 +130,9 @@ impl AnalysisSupervisor {
                 tokio::select! {
                     biased;
                     cmd = self.command_receiver.recv() => match cmd {
-                        Some(Command::Restart) => {
-                            info!("Restarting analysis worker by command...");
-                            self.stop_actor().await;
-                            self.spawn_actor();
-                        }
-                        Some(Command::CameraRemoved(camera_name)) => {
+                        Some(Command::ReloadCameras) => {
                             if let Some(tx) = &self.actor_channel {
-                                let _ = tx.send(analysis_actor::Command::CameraRemoved(camera_name)).await;
+                                let _ = tx.send(analysis_actor::Command::ReloadCameras).await;
                             }
                         }
                         Some(Command::Shutdown) | None => {
@@ -161,10 +154,7 @@ impl AnalysisSupervisor {
                 tokio::select! {
                     biased;
                     cmd = self.command_receiver.recv() => match cmd {
-                        Some(Command::Restart) => {
-                            self.spawn_actor();
-                        }
-                        Some(Command::CameraRemoved(_)) => {}
+                        Some(Command::ReloadCameras) => {}
                         Some(Command::Shutdown) | None => {
                             info!("Shutting down analysis supervisor during restart backoff...");
                             self.command_receiver.close();
