@@ -780,6 +780,12 @@ def add_worker_args(parser: argparse.ArgumentParser) -> None:
         help="Detector confidence threshold (default: 0.35).",
     )
     parser.add_argument(
+        "--min-box-area-frac",
+        type=float,
+        default=0.0006,
+        help="Min detection bbox area as a fraction of frame area, 0 disables (default: 0.0006).",
+    )
+    parser.add_argument(
         "--confirm-hits",
         type=int,
         default=3,
@@ -833,6 +839,7 @@ def run_worker_from_args(args: argparse.Namespace) -> int:
                 model_name=args.model,
                 imgsz=args.imgsz,
                 confidence_threshold=args.conf,
+                min_box_area_frac=args.min_box_area_frac,
                 half=not args.fp32,
                 device=f"cuda:{args.gpu_id}",
                 labels=(args.label,),

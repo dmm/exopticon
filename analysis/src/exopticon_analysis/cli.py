@@ -140,6 +140,8 @@ def _worker_cmd_from_args(
         str(args.batch_wait_ms),
         "--conf",
         str(args.conf),
+        "--min-box-area-frac",
+        str(args.min_box_area_frac),
         "--confirm-hits",
         str(args.confirm_hits),
         "--confirm-peak-conf",

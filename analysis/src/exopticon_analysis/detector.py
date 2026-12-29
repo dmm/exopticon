@@ -20,6 +20,7 @@ class DetectorConfig:
     imgsz: int = 960
     confidence_threshold: float = 0.35
     iou_threshold: float = 0.45
+    min_box_area_frac: float = 0.0006
     max_det: int = 50
     half: bool = True
     device: str = "cuda:0"
@@ -217,18 +218,23 @@ class YoloDetector:
 
         results: list[list[Detection]] = []
         offset = 0
+        min_area_frac = max(0.0, float(self.config.min_box_area_frac))
         for count, tf in zip(counts, transforms):
             frame_dets: list[Detection] = []
+            min_area = min_area_frac * float(max(1, tf.orig_w * tf.orig_h))
             for x1, y1, x2, y2, conf, cls_id in rows[offset : offset + count]:
                 bx1 = max(0.0, min(float(tf.orig_w), (x1 - tf.pad_x) * tf.scale_x))
                 by1 = max(0.0, min(float(tf.orig_h), (y1 - tf.pad_y) * tf.scale_y))
                 bx2 = max(0.0, min(float(tf.orig_w), (x2 - tf.pad_x) * tf.scale_x))
                 by2 = max(0.0, min(float(tf.orig_h), (y2 - tf.pad_y) * tf.scale_y))
+                bbox = BBox(x1=bx1, y1=by1, x2=bx2, y2=by2)
+                if min_area > 0.0 and bbox.area < min_area:
+                    continue
                 frame_dets.append(
                     Detection(
                         label=self._names.get(int(cls_id), str(int(cls_id))),
                         confidence=float(conf),
-                        bbox=BBox(x1=bx1, y1=by1, x2=bx2, y2=by2),
+                        bbox=bbox,
                     )
                 )
             results.append(frame_dets)
