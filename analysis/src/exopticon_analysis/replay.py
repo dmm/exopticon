@@ -216,7 +216,7 @@ def replay_clips(
     clip_paths: list[Path],
     worker_command: list[str],
     *,
-    speed: float = 15.0,
+    speed: float = 0.0,
     demux_fn: PacketStreamFn | None = None,
 ) -> tuple[ReadyEvent, list[ClipResult], MetricsEvent | None]:
     """Replay clips sequentially through a live worker and return ClipResults."""
@@ -234,6 +234,7 @@ def replay_clips(
             prev = session.latest_metrics
             prev_decoded = prev.decoded_frames if prev else 0
             prev_analyzed = prev.analyzed_frames if prev else 0
+            prev_dropped = prev.dropped_frames if prev else 0
             raw_packets = 0
 
             for pkt in packets:
@@ -253,9 +254,8 @@ def replay_clips(
                         payload=pkt.payload,
                     )
                 )
+                session.flush()
                 raw_packets += 1
-                if raw_packets % 8 == 0:
-                    session.flush()
 
             session.send(CameraRemovedMessage(camera_name=cam_name))
             session.flush()
@@ -268,6 +268,7 @@ def replay_clips(
             cur = session.latest_metrics
             decoded_delta = (cur.decoded_frames - prev_decoded) if cur else raw_packets
             analyzed_delta = (cur.analyzed_frames - prev_analyzed) if cur else 0
+            dropped_delta = (cur.dropped_frames - prev_dropped) if cur else 0
             results.append(
                 ClipResult(
                     clip_name=clip_path.name,
@@ -277,6 +278,7 @@ def replay_clips(
                     tracks=tracks,
                     decoded_frames=max(0, decoded_delta) or raw_packets,
                     analyzed_frames=max(0, analyzed_delta),
+                    dropped_frames=max(0, dropped_delta),
                 )
             )
     finally:

@@ -117,3 +117,23 @@ def test_replay_multistream_interleaves_streams_over_stdin_pipe() -> None:
     assert res.decoded_frames == res.packets_sent
     assert res.confirmed_tracks == 4
     assert res.closed_tracks == 4
+
+
+def test_cli_replay_enables_no_drop_by_default_for_accuracy_mode_only() -> None:
+    from exopticon_analysis.cli import _worker_cmd_from_args, build_parser
+
+    parser = build_parser()
+
+    acc_args = parser.parse_args(["replay", "clip.mp4"])
+    assert acc_args.speed == 0.0
+    assert acc_args.allow_drops is False
+    cmd_acc = _worker_cmd_from_args(acc_args, force_no_drop=True)
+    assert "--no-drop" in cmd_acc
+
+    allow_args = parser.parse_args(["replay", "clip.mp4", "--allow-drops"])
+    cmd_allow = _worker_cmd_from_args(allow_args, force_no_drop=False)
+    assert "--no-drop" not in cmd_allow
+
+    multi_args = parser.parse_args(["replay", "clip.mp4", "--streams", "4"])
+    cmd_multi = _worker_cmd_from_args(multi_args, force_no_drop=False)
+    assert "--no-drop" not in cmd_multi

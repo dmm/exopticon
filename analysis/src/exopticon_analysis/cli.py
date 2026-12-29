@@ -117,7 +117,9 @@ def _print_multistream_summary(res: Any) -> None:
     print("-" * 72)
 
 
-def _worker_cmd_from_args(args: argparse.Namespace) -> list[str]:
+def _worker_cmd_from_args(
+    args: argparse.Namespace, *, force_no_drop: bool = False
+) -> list[str]:
     if args.worker_cmd:
         return shlex.split(args.worker_cmd)
     cmd = [
@@ -149,6 +151,8 @@ def _worker_cmd_from_args(args: argparse.Namespace) -> list[str]:
     ]
     if args.fp32:
         cmd.append("--fp32")
+    if args.no_drop or force_no_drop:
+        cmd.append("--no-drop")
     return cmd
 
 
@@ -160,9 +164,12 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         print("No .mp4/.mkv clips found.", file=sys.stderr)
         return 1
 
-    worker_cmd = _worker_cmd_from_args(args)
+    multistream = args.streams > 1 or args.realtime or args.max_throughput
+    worker_cmd = _worker_cmd_from_args(
+        args, force_no_drop=(not multistream and not args.allow_drops)
+    )
 
-    if args.streams > 1 or args.realtime or args.max_throughput:
+    if multistream:
         res = replay_multistream(
             clips,
             worker_cmd,
@@ -191,7 +198,8 @@ def _cmd_replay(args: argparse.Namespace) -> int:
         else:
             print(f"Warning: ground truth file not found: {gt_path}", file=sys.stderr)
 
-    print(f"WORKER REPLAY (model={ready.model}, speed={args.speed:.1f}x)")
+    speed_str = "unpaced" if args.speed <= 0.0 else f"{args.speed:.1f}x"
+    print(f"WORKER REPLAY (model={ready.model}, speed={speed_str})")
     _print_replay_summary(results, evaluations)
     if final_metrics is not None:
         print(
@@ -201,6 +209,12 @@ def _cmd_replay(args: argparse.Namespace) -> int:
             f"p50={final_metrics.inference_latency_p50_ms:.1f}ms "
             f"p95={final_metrics.inference_latency_p95_ms:.1f}ms"
         )
+        if final_metrics.dropped_frames > 0:
+            print(
+                f"WARNING: {final_metrics.dropped_frames} sampled frame(s) were dropped "
+                "during accuracy replay; results may be non-deterministic.",
+                file=sys.stderr,
+            )
 
     if args.output_json:
         payload: dict[str, Any] = {"clips": [r.to_dict() for r in results]}
@@ -246,7 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_worker_args(replay_p)
     replay_p.add_argument("--ground-truth", default=None, help="Optional ground_truth.yaml for FP/FN scoring.")
-    replay_p.add_argument("--speed", type=float, default=15.0, help="Replay speed multiplier in accuracy mode (0=unpaced, default: 15.0).")
+    replay_p.add_argument("--speed", type=float, default=0.0, help="Replay speed multiplier in accuracy mode (0=unpaced, default: 0.0).")
+    replay_p.add_argument("--allow-drops", action="store_true", help="Disable --no-drop backpressure in single-stream accuracy replay.")
     replay_p.add_argument("--streams", type=int, default=1, help="Concurrent streams (>1 enters multi-stream IPC benchmark mode).")
     replay_p.add_argument("--duration", type=float, default=15.0, help="Duration in seconds for multi-stream mode (default: 15.0).")
     replay_p.add_argument("--realtime", action="store_true", help="Force realtime-paced multi-stream mode.")

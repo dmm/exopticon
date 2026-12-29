@@ -216,3 +216,183 @@ def test_gpu_analysis_worker_decodes_subsamples_tracks_and_closes_on_removal_and
     assert isinstance(events[-1], MetricsEvent)
     assert events[-1].decoded_frames == 5
     assert events[-1].analyzed_frames == 5
+
+
+class _SlowIntensityStubDetector(_IntensityStubDetector):
+    """Simulates GPU inference slower than packet arrival to test backpressure."""
+
+    def __init__(self, delay_sec: float = 0.015) -> None:
+        self._delay_sec = delay_sec
+
+    def detect_prepped_batch(
+        self,
+        prepped_bchw: torch.Tensor,
+        transforms: list[LetterboxTransform],
+    ) -> list[list[Detection]]:
+        time.sleep(self._delay_sec)
+        return super().detect_prepped_batch(prepped_bchw, transforms)
+
+
+def test_no_drop_mode_backpressures_and_drains_tail_frame_on_camera_removed() -> None:
+    base_us = 1_766_500_000_000_000
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    in_stream = os.fdopen(in_r, "rb", buffering=0)
+    writer = os.fdopen(in_w, "wb", buffering=0)
+    out_reader = os.fdopen(out_r, "rb", buffering=0)
+    out_stream = os.fdopen(out_w, "wb", buffering=0)
+
+    cfg = GpuWorkerConfig(
+        target_fps=5.0,
+        max_batch_size=4,
+        batch_wait_ms=2.0,
+        metrics_interval_sec=60.0,
+        no_drop=True,
+        detector=DetectorConfig(model_name="stub-yolo", device="cpu", half=False),
+        tracker=TrackerConfig(confirm_min_hits=6, confirm_min_peak_confidence=0.5),
+    )
+    worker = GpuAnalysisWorker(
+        cfg,
+        detector=_SlowIntensityStubDetector(delay_sec=0.015),
+        decoder_factory=lambda _codec: _StubDecoder(),
+    )
+
+    events: list[object] = []
+    ready_seen = threading.Event()
+
+    def collect_events() -> None:
+        try:
+            while True:
+                ev = read_worker_event_frame(out_reader)
+                if ev is None:
+                    break
+                events.append(ev)
+                if isinstance(ev, ReadyEvent):
+                    ready_seen.set()
+        finally:
+            out_reader.close()
+
+    def feed_packets() -> None:
+        try:
+            assert ready_seen.wait(timeout=10.0)
+            # Blast 6 packets back-to-back with no sleep, followed immediately
+            # by CameraRemoved. Without --no-drop backpressure and tail-frame
+            # draining, frames would be overwritten or discarded before tracking.
+            for i in range(6):
+                writer.write(
+                    encode_inbound_frame(
+                        PacketMessage(
+                            "driveway",
+                            "h264",
+                            i * 18_000,
+                            200_000,
+                            base_us + i * 200_000,
+                            bytes([220]),
+                        )
+                    )
+                )
+            writer.write(encode_inbound_frame(CameraRemovedMessage("driveway")))
+            writer.write(encode_inbound_frame(ShutdownMessage()))
+            writer.flush()
+        finally:
+            writer.close()
+
+    collector = threading.Thread(target=collect_events)
+    feeder = threading.Thread(target=feed_packets)
+    collector.start()
+    feeder.start()
+    try:
+        rc = worker.run(in_stream, out_stream)
+    finally:
+        in_stream.close()
+        out_stream.close()
+        feeder.join(timeout=5.0)
+        collector.join(timeout=5.0)
+
+    assert rc == 0
+    closed = [
+        e.track
+        for e in events
+        if isinstance(e, TrackEvent) and e.kind == "track_closed"
+    ]
+    assert len(closed) == 1
+    assert closed[0].detection_count == 6
+    assert closed[0].end_time_us == base_us + 5 * 200_000
+
+    metrics = [e for e in events if isinstance(e, MetricsEvent)]
+    assert len(metrics) >= 2  # camera_removed barrier + shutdown
+    assert metrics[-1].decoded_frames == 6
+    assert metrics[-1].analyzed_frames == 6
+    assert metrics[-1].dropped_frames == 0
+
+
+def test_no_drop_mode_unblocks_producer_if_inference_thread_errors() -> None:
+    class _FailingDetector(_IntensityStubDetector):
+        def detect_prepped_batch(
+            self,
+            prepped_bchw: torch.Tensor,
+            transforms: list[LetterboxTransform],
+        ) -> list[list[Detection]]:
+            time.sleep(0.02)
+            raise RuntimeError("boom")
+
+    base_us = 1_766_500_000_000_000
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    in_stream = os.fdopen(in_r, "rb", buffering=0)
+    writer = os.fdopen(in_w, "wb", buffering=0)
+    out_reader = os.fdopen(out_r, "rb", buffering=0)
+    out_stream = os.fdopen(out_w, "wb", buffering=0)
+
+    cfg = GpuWorkerConfig(
+        target_fps=5.0,
+        no_drop=True,
+        detector=DetectorConfig(model_name="stub-yolo", device="cpu", half=False),
+    )
+    worker = GpuAnalysisWorker(
+        cfg, detector=_FailingDetector(), decoder_factory=lambda _codec: _StubDecoder()
+    )
+
+    def drain_out() -> None:
+        try:
+            while read_worker_event_frame(out_reader) is not None:
+                pass
+        finally:
+            out_reader.close()
+
+    def feed_many() -> None:
+        try:
+            for i in range(5):
+                writer.write(
+                    encode_inbound_frame(
+                        PacketMessage(
+                            "cam",
+                            "h264",
+                            i * 18_000,
+                            200_000,
+                            base_us + i * 200_000,
+                            bytes([220]),
+                        )
+                    )
+                )
+            writer.write(encode_inbound_frame(ShutdownMessage()))
+            writer.flush()
+        except BrokenPipeError:
+            pass
+        finally:
+            writer.close()
+
+    drainer = threading.Thread(target=drain_out)
+    feeder = threading.Thread(target=feed_many)
+    drainer.start()
+    feeder.start()
+    try:
+        import pytest
+
+        with pytest.raises(RuntimeError, match="boom"):
+            worker.run(in_stream, out_stream)
+    finally:
+        in_stream.close()
+        out_stream.close()
+        feeder.join(timeout=5.0)
+        drainer.join(timeout=5.0)

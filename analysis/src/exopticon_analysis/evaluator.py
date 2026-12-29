@@ -22,6 +22,7 @@ class ClipResult:
     tracks: list[TrackPayload]
     decoded_frames: int = 0
     analyzed_frames: int = 0
+    dropped_frames: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -30,6 +31,7 @@ class ClipResult:
             "wall_sec": round(self.wall_sec, 3),
             "decoded_frames": self.decoded_frames,
             "analyzed_frames": self.analyzed_frames,
+            "dropped_frames": self.dropped_frames,
             "confirmed_track_count": len(self.tracks),
             "tracks": [t.to_dict() for t in self.tracks],
         }

@@ -58,25 +58,48 @@ class ReadyFrame:
 
 
 class LatestFrameSlot:
-    """Thread-safe 1-slot drop-oldest buffer for a single camera stream."""
+    """Thread-safe 1-slot buffer for a single camera stream.
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
+    In live mode (`block_on_full=False`), `put()` overwrites any unread frame
+    (drop-oldest load shedding). In deterministic replay mode
+    (`block_on_full=True`), `put()` blocks until the inference thread consumes
+    the pending frame or the slot is closed, guaranteeing zero dropped frames.
+    """
+
+    def __init__(self, *, block_on_full: bool = False) -> None:
+        self._cond = threading.Condition()
         self._item: ReadyFrame | None = None
+        self._block_on_full = block_on_full
+        self._closed = False
 
     def put(self, item: ReadyFrame) -> bool:
         """Deposit a new latest frame. Returns True if an unread frame was dropped."""
-        with self._lock:
+        with self._cond:
+            if self._block_on_full:
+                while self._item is not None and not self._closed:
+                    self._cond.wait()
+                if self._closed:
+                    return False
+                self._item = item
+                return False
             overwrote = self._item is not None
             self._item = item
             return overwrote
 
     def take(self) -> ReadyFrame | None:
         """Atomically take the latest frame if one is waiting."""
-        with self._lock:
+        with self._cond:
             item = self._item
             self._item = None
+            if item is not None and self._block_on_full:
+                self._cond.notify_all()
             return item
+
+    def close(self) -> None:
+        """Unblock any producer waiting in `put()`."""
+        with self._cond:
+            self._closed = True
+            self._cond.notify_all()
 
 
 @dataclass(slots=True)
@@ -88,6 +111,7 @@ class GpuWorkerConfig:
     batch_wait_ms: float = 2.0
     metrics_interval_sec: float = 5.0
     gpu_id: int = 0
+    no_drop: bool = False
     detector: DetectorConfig | None = None
     tracker: TrackerConfig = field(default_factory=TrackerConfig)
 
@@ -299,9 +323,12 @@ class GpuAnalysisWorker:
 
         self._slots_lock = threading.Lock()
         self._slots: dict[str, LatestFrameSlot] = {}
+        self._slots_closed = False
         self._ready_signal = threading.Event()
         self._stop_event = threading.Event()
-        self._control_queue: queue.Queue[tuple[str, str]] = queue.Queue()
+        self._control_queue: queue.Queue[tuple[str, str, ReadyFrame | None]] = (
+            queue.Queue()
+        )
 
         self._stats_lock = threading.Lock()
         self._decoded_frames = 0
@@ -315,9 +342,18 @@ class GpuAnalysisWorker:
 
         return torch.cuda.is_available() and self._detector_cfg.device.startswith("cuda")
 
-    def _post_control(self, kind: str, arg: str) -> None:
-        self._control_queue.put((kind, arg))
+    def _post_control(
+        self, kind: str, arg: str, tail_frame: ReadyFrame | None = None
+    ) -> None:
+        self._control_queue.put((kind, arg, tail_frame))
         self._ready_signal.set()
+
+    def _close_all_slots(self) -> None:
+        with self._slots_lock:
+            self._slots_closed = True
+            slots = list(self._slots.values())
+        for slot in slots:
+            slot.close()
 
     # --- Thread B (inference, tracking, stdout writer) ---
 
@@ -376,12 +412,15 @@ class GpuAnalysisWorker:
     def _drain_control_commands(self, state: _InferenceState) -> None:
         while True:
             try:
-                cmd_kind, arg = self._control_queue.get_nowait()
+                cmd_kind, arg, tail_frame = self._control_queue.get_nowait()
             except queue.Empty:
                 return
 
             if cmd_kind == "camera_removed":
+                if tail_frame is not None:
+                    self._run_batch(state, [(arg, tail_frame)])
                 self._finalize_camera_tracker(state, arg)
+                self._emit_metrics(state)
                 write_worker_event_frame(
                     state.out_stream,
                     LogEvent(level="info", message=f"removed camera state for {arg}"),
@@ -515,7 +554,8 @@ class GpuAnalysisWorker:
                     self._run_batch(state, batch_items)
 
                 now = time.perf_counter()
-                self._expire_idle_tracks(state, now)
+                if not self.config.no_drop:
+                    self._expire_idle_tracks(state, now)
                 self._maybe_emit_periodic_metrics(state, now)
 
                 if batch_items:
@@ -526,7 +566,11 @@ class GpuAnalysisWorker:
 
                 if self._ready_signal.wait(timeout=0.1):
                     self._ready_signal.clear()
-                    if wait_sec > 0.0 and not self._stop_event.is_set():
+                    if (
+                        wait_sec > 0.0
+                        and not self._stop_event.is_set()
+                        and not (self.config.no_drop and len(self._slots) <= 1)
+                    ):
                         time.sleep(wait_sec)
 
             for cam_name in list(state.track_states.keys()):
@@ -534,16 +578,23 @@ class GpuAnalysisWorker:
             self._emit_metrics(state)
         except BaseException as exc:
             error_box.append(exc)
+        finally:
+            self._close_all_slots()
 
     # --- Thread A (stdin reader, NVDEC decode, GPU letterbox) ---
 
     def _handle_camera_removed(self, camera_name: str) -> None:
         cam = self._cameras.pop(camera_name, None)
+        tail_frame: ReadyFrame | None = None
         if cam is not None:
             with self._slots_lock:
                 self._slots.pop(camera_name, None)
+            tail_frame = cam.slot.take()
+            cam.slot.close()
+            if self._decode_cuda_stream is not None:
+                self._decode_cuda_stream.synchronize()
             cam.decoder.close()
-        self._post_control("camera_removed", camera_name)
+        self._post_control("camera_removed", camera_name, tail_frame)
 
     def _get_or_open_camera(
         self, camera_name: str, codec: str
@@ -560,7 +611,7 @@ class GpuAnalysisWorker:
             )
             return None
 
-        slot = LatestFrameSlot()
+        slot = LatestFrameSlot(block_on_full=self.config.no_drop)
         cam = _CameraDecodeState(
             camera_name=camera_name,
             decoder=decoder,
@@ -568,6 +619,8 @@ class GpuAnalysisWorker:
         )
         self._cameras[camera_name] = cam
         with self._slots_lock:
+            if self._slots_closed:
+                slot.close()
             self._slots[camera_name] = slot
         return cam
 
@@ -670,8 +723,11 @@ class GpuAnalysisWorker:
             exit_code = 1
         finally:
             self._stop_event.set()
+            self._close_all_slots()
             self._ready_signal.set()
             infer_thread.join(timeout=10.0)
+            if self._decode_cuda_stream is not None:
+                self._decode_cuda_stream.synchronize()
             for cam in self._cameras.values():
                 cam.decoder.close()
             self._cameras.clear()
@@ -752,6 +808,11 @@ def add_worker_args(parser: argparse.ArgumentParser) -> None:
         default=0,
         help="CUDA GPU index (default: 0).",
     )
+    parser.add_argument(
+        "--no-drop",
+        action="store_true",
+        help="Block instead of dropping frames when inference is busy (deterministic offline replay).",
+    )
 
 
 def run_worker_from_args(args: argparse.Namespace) -> int:
@@ -767,6 +828,7 @@ def run_worker_from_args(args: argparse.Namespace) -> int:
             batch_wait_ms=args.batch_wait_ms,
             metrics_interval_sec=args.metrics_interval_sec,
             gpu_id=args.gpu_id,
+            no_drop=args.no_drop,
             detector=DetectorConfig(
                 model_name=args.model,
                 imgsz=args.imgsz,
