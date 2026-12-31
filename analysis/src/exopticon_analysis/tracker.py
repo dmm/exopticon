@@ -17,7 +17,7 @@ class TrackerConfig:
     iou_threshold: float = 0.2
     max_center_distance_norm: float = 0.15
     confirm_min_hits: int = 3
-    confirm_min_peak_confidence: float = 0.45
+    confirm_min_peak_confidence: float = 0.55
     tentative_max_age_sec: float = 1.5
     confirmed_max_age_sec: float = 3.0
     observation_interval_sec: float = 0.5

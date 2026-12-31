@@ -794,8 +794,8 @@ def add_worker_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--confirm-peak-conf",
         type=float,
-        default=0.45,
-        help="Min peak confidence to confirm a track (default: 0.45).",
+        default=0.55,
+        help="Min peak confidence to confirm a track (default: 0.55).",
     )
     parser.add_argument(
         "--metrics-interval-sec",
